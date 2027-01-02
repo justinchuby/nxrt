@@ -692,7 +692,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 val status = item.reason ?: "Ready to prepare"
                                 details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
                             }
-                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null }
+                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null }
                         }
                     }
                 } catch (error: Exception) {
@@ -894,7 +894,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 if (modelLimit < voice.model.bytes) {
                     Text("Choose 256 MiB or higher under Model limit to load the installed voice.")
                 } else {
-                    key(slot.root) { SynthesisLab(voice, slot.root, lifecycle, idle) { useModel(slot, it) } }
+                    key(slot.root) { SynthesisLab(null, lifecycle, idle, { voice.render(slot.root, host, it) }) { useModel(slot, it) } }
                 }
             }
             if (slot.source == decision.model.url.toString()) {
@@ -953,15 +953,28 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 if (showDetails) Text(details, style = MaterialTheme.typography.bodySmall)
                 workflows.forEach { item ->
                     key(slot.root, item.contract, item.entry) {
-                        val source = VisionSource.Package(slot::open, item.entry, modelLimit)
                         val task = item.imageTask
-                        if (task == null) {
+                        val synthesis = item.synthesis
+                        if (synthesis != null) {
+                            var expanded by remember { mutableStateOf(false) }
+                            OutlinedButton({ expanded = !expanded }, enabled = idle) {
+                                Text("Speech synthesis · ${item.entry ?: "Default"}")
+                            }
+                            if (expanded) {
+                                if (synthesis.sampleRate in 8000L..192000L) {
+                                    SynthesisLab(synthesis, lifecycle, idle, { text ->
+                                        synthesizePackage(text, slot::open, item.entry, modelLimit, host)
+                                    }) { useModel(slot, it) }
+                                } else Text("Playback requires a sample rate between 8 and 192 kHz.")
+                            }
+                        } else if (task == null) {
                             WorkflowEditor(slot, item, modelLimit, idle) { useModel(slot, it) }
                         } else {
                             var expanded by remember { mutableStateOf(false) }
                             OutlinedButton({ expanded = !expanded }, enabled = idle) {
                                 Text("Photo workflow · ${item.entry ?: "Default"} · ${item.contract}")
                             }
+                            val source = VisionSource.Package(slot::open, item.entry, modelLimit)
                             if (expanded) when (task) {
                                 ai.nxrt.Model.ImageTask.CLASSIFICATION ->
                                     PhotoLab(source, lifecycle, idle, openStory) { useModel(slot, it) }

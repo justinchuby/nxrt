@@ -1065,7 +1065,9 @@ struct Models: View {
       if modelLimit < voice.model.bytes {
         raiseLimit(256)
       } else {
-        SynthesisLab(voice: voice, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+        SynthesisLab(capability: nil, render: { text in
+          try await voice.render(root: entry.id, admission: admission, text: text)
+        }, start: { useModel(entry, $0) })
           .id(entry.id)
       }
     }
@@ -1099,6 +1101,18 @@ struct Models: View {
       }
       ForEach(check.workflows.indices, id: \.self) { i in
         let item = check.workflows[i]
+        if let voice = item.synthesis {
+          DisclosureGroup("Speech synthesis · " + (item.entry ?? "Default")) {
+            if (8000...192000).contains(voice.sampleRate) {
+              SynthesisLab(capability: voice, render: { text in
+                try await SynthesisLab.synthesize(text, path: entry.open(), entry: item.entry,
+                                                  limit: Int(modelLimit), admission: admission)
+              }, start: { useModel(entry, $0) })
+            } else {
+              Text("Playback requires a sample rate between 8 and 192 kHz.")
+            }
+          }.id(entry.id.appendingPathComponent(String(i)))
+        }
         if let task = item.imageTask {
           let source = VisionSource.package(entry.open, entry: item.entry, limit: Int(modelLimit))
           DisclosureGroup("Photo workflow · " + (item.entry ?? "Default") + " · " + item.contract) {
@@ -1265,7 +1279,7 @@ struct Models: View {
         do {
           let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
           speech = inspected.speech
-          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil }
+          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil }
           for item in inspected.descriptors {
             let status = item.availability.reason ?? "Ready to prepare"
             details.append("\(item.entry ?? "Default") · \(item.contract) v\(item.version) · \(status)")

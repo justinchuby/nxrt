@@ -3,6 +3,9 @@ package ai.nxrt.playground
 import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubArtifact
 import ai.nxrt.Tensor
+import ai.nxrt.Model
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -45,7 +48,7 @@ internal fun voicePcm(output: Tensor, rate: Int): ShortArray {
     val samples = output.toFloatArray()
     require(rate in 8000..192000 && output.shape.contentEquals(longArrayOf(1, samples.size.toLong())) &&
         samples.size in 1..30 * rate && samples.all { it.isFinite() } && samples.any { kotlin.math.abs(it) > .001f }) {
-        "Expected up to 30 seconds of audible mono speech. Try a shorter English sentence."
+        "Expected up to 30 seconds of audible mono speech. Try a shorter sentence."
     }
     return ShortArray(samples.size) { (samples[it].coerceIn(-1f, 1f) * 32767).toInt().toShort() }
 }
@@ -96,33 +99,56 @@ private suspend fun Context.playSpeech(samples: ShortArray, rate: Int) {
     }
 }
 
+internal suspend fun synthesizePackage(text: String, open: () -> File, entry: String?, limit: Long,
+                                       host: ConcurrencyLimiter): SpeechClip = withContext(Dispatchers.IO) {
+    Model.inspect(open().absolutePath, limit, host).use { owner ->
+        ensureActive()
+        val audio = owner.prepareSynthesis(entry).synthesize(text)
+        ensureActive()
+        SpeechClip(voicePcm(audio.samples, audio.sampleRate), audio.sampleRate)
+    }
+}
+
 @Composable
-internal fun SynthesisLab(voice: Synthesis, root: File, lifecycle: Lifecycle, idle: Boolean,
-                          start: (suspend () -> Unit) -> Unit) {
-    val host = LocalAdmission.current
+internal fun SynthesisLab(capability: Model.SynthesisCapability?, lifecycle: Lifecycle, idle: Boolean,
+                          render: suspend (String) -> SpeechClip, start: (suspend () -> Unit) -> Unit) {
+    val initial = if (capability == null) sample else ""
     val context = LocalContext.current.applicationContext
-    var text by remember { mutableStateOf(sample) }
+    var text by remember { mutableStateOf(initial) }
     var pcm by remember { mutableStateOf<SpeechClip?>(null) }
     var playback by remember { mutableStateOf<Job?>(null) }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) playback?.cancel()
-            if (event == Lifecycle.Event.ON_STOP) { pcm = null; text = sample }
+            if (event == Lifecycle.Event.ON_STOP) { pcm = null; text = initial }
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer); playback?.cancel() }
     }
-    Text("Text to speech · MMS English · CPU", style = MaterialTheme.typography.titleMedium)
-    OutlinedTextField(text, { text = it; pcm = null }, enabled = idle, label = { Text("English sentence") })
-    Text("Up to 100 characters · Noncommercial use only", style = MaterialTheme.typography.bodySmall)
+    if (capability == null) Text("Text to speech · MMS English · CPU", style = MaterialTheme.typography.titleMedium)
+    OutlinedTextField(text, { text = it; pcm = null }, Modifier.testTag("synthesisInput"), enabled = idle,
+        label = { Text(if (capability == null) "English sentence" else "Text to speak") })
+    val bytes = text.toByteArray().size
+    if (capability == null) {
+        Text("Noncommercial use only", style = MaterialTheme.typography.bodySmall)
+    } else {
+        Text("$bytes / ${capability.maxUtf8Bytes} UTF-8 bytes · ${capability.sampleRate} Hz")
+        var show by remember { mutableStateOf(false) }
+        TextButton({ show = !show }) { Text("Supported characters") }
+        if (show) {
+            Text(capability.alphabet)
+            Text("Separators · " + org.json.JSONObject.quote(capability.separators))
+            if (capability.lowercaseAscii) Text("ASCII letters are converted to lowercase.")
+        }
+    }
     Button({
         val input = text
         start {
             pcm = null
-            val result = voice.render(root, host, input)
+            val result = render(input)
             if (input == text && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) pcm = result
         }
-    }, enabled = idle) { Text("Synthesize speech") }
+    }, enabled = idle && bytes > 0 && bytes <= (capability?.maxUtf8Bytes ?: Long.MAX_VALUE)) { Text("Synthesize speech") }
     pcm?.let { audio ->
         val clock = if (audio.rate % 1000 == 0) "${audio.rate / 1000} kHz" else "${audio.rate} Hz"
         Text("Speech ready · ${audio.samples.size * 1000L / audio.rate} ms · $clock mono")

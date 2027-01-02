@@ -427,7 +427,22 @@ The [character synthesis contract](catalog/workflows/mms/inference_metadata.json
 binds a UTF-8 phrase to a JSON vocabulary, interleaved blanks, a validity
 mask and a mono waveform. Include `vocab.json` and the pinned ONNX model
 in the directory. Inspect the declared alphabet, separators, byte limit
-and sample rate before offering the voice.
+and sample rate before offering the voice. Both Playgrounds list each supported
+`descriptor.synthesis` under **Models → Inspect model**. Pass the selected
+`descriptor.entry` to `model.prepareSynthesis(entry: descriptor.entry)` in
+Swift or `model.prepareSynthesis(descriptor.entry)` in Kotlin. Omitting the
+entry selects the default voice when unambiguous. Rust handles character
+normalization and vocabulary lookup.
+
+To reproduce the package UI tests, run
+`python3 mobile/native/synthesis_fixture.py DIR` with the catalog MMS
+`model.onnx` and `vocab.json` in DIR. This checks the pinned hashes and writes
+a local `voice.nxrtpackage` with a named `narrate` entry and a 24-byte limit.
+In a clean simulator installation, stage it as `ModelLab-<UUID>/local.nxrtpackage`
+under Application Support (iOS) or no_backup (Android), with sibling file
+`title` containing `00 Voice fixture`. Run `testPackageSynthesis` on iOS or
+`PlaygroundTest#packageSynthesis` with `-e voiceUI true` on Android. The tests
+stop before playback.
 
 ```swift
 let voice = try await model.prepareSynthesis()

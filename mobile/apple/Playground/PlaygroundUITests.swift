@@ -1108,3 +1108,33 @@ extension PlaygroundUITests {
     XCTAssertTrue(prediction.label.contains("cat") || prediction.label.contains("tabby"), prediction.label)
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testPackageSynthesis() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Voice fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the voice UI fixture first.")
+    app.buttons["modelLimit"].tap()
+    app.buttons["256 MiB"].tap()
+    app.buttons["Inspect model"].tap()
+    let voice = app.buttons["Speech synthesis · narrate"]
+    XCTAssertTrue(voice.waitForExistence(timeout: 10), app.debugDescription)
+    voice.tap()
+    let input = app.textFields["synthesisInput"]
+    XCTAssertTrue(input.waitForExistence(timeout: 5))
+    let run = app.buttons["Synthesize speech"]
+    if !run.exists { app.swipeUp() }
+    XCTAssertFalse(run.isEnabled)
+    input.tap()
+    input.typeText("Hello world")
+    XCTAssertTrue(app.staticTexts["synthesisLimit"].label.contains("11 / 24 UTF-8 bytes"))
+    run.tap()
+    let status = app.staticTexts["speechReady"]
+    XCTAssertTrue(status.waitForExistence(timeout: 45), app.debugDescription)
+    XCTAssertTrue(status.label.contains("16 kHz mono"))
+    XCTAssertTrue(app.buttons["Play speech"].exists)
+  }
+}

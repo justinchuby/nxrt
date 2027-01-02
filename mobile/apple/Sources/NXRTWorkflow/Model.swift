@@ -35,6 +35,21 @@ public final class Model: Sendable {
     /// Interfaces accepting source RGB with package-defined geometry.
     public enum ImageTask: Sendable { case classification, foreground }
     public let imageTask: ImageTask?
+    public let synthesis: SynthesisCapability?
+
+    /// Character rules are descriptive. The runtime validates and encodes text.
+    public struct SynthesisCapability: Decodable, Sendable {
+      public let alphabet, separators: String
+      public let lowercaseASCII: Bool
+      public let maxUTF8Bytes, sampleRate: UInt64
+
+      private enum CodingKeys: String, CodingKey {
+        case alphabet, separators
+        case lowercaseASCII = "lowercase_ascii"
+        case maxUTF8Bytes = "max_utf8_bytes"
+        case sampleRate = "sample_rate"
+      }
+    }
     public let generation: [String: GenerationView]
 
     public struct GenerationView: Decodable, Sendable {
@@ -129,6 +144,12 @@ public final class Model: Sendable {
           .decode(TensorPorts.self, forKey: .io)
       } else {
         tensors = nil
+      }
+      if contract == "pkg.nxrt.synthesis.characters", version == 1, availability.status == "needs_preparation" {
+        synthesis = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(SynthesisCapability.self, forKey: .io)
+      } else {
+        synthesis = nil
       }
       if contract == "pkg.nxrt.speech.transducer", version == 1, availability.status == "needs_preparation" {
         transducer = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
@@ -251,8 +272,8 @@ public final class Model: Sendable {
     CTCModel(tensors: try await prepareTensors(contract: "pkg.nxrt.speech.ctc"))
   }
 
-  public func prepareSynthesis() async throws -> Synthesizer {
-    Synthesizer(tensors: try await prepareTensors(contract: "pkg.nxrt.synthesis.characters"))
+  public func prepareSynthesis(entry: String? = nil) async throws -> Synthesizer {
+    Synthesizer(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.synthesis.characters"))
   }
 
   public func prepareForeground(entry: String? = nil) async throws -> ForegroundModel {

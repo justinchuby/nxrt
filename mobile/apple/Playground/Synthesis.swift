@@ -43,7 +43,7 @@ struct SpeechClip: Sendable {
     guard (8000...192000).contains(rate), let values = try? output.floats(),
           output.shape == [1, Int64(values.count)], (1...(rate * 30)).contains(values.count),
           values.allSatisfy(\.isFinite), values.contains(where: { abs($0) > 0.001 }) else {
-      throw LabError("Expected up to 30 seconds of audible mono speech. Try a shorter English sentence.")
+      throw LabError("Expected up to 30 seconds of audible mono speech. Try a shorter sentence.")
     }
     samples = values.map { Int16(max(-1, min(1, $0)) * 32767) }
   }
@@ -93,32 +93,56 @@ struct SpeechClip: Sendable {
 }
 
 struct SynthesisLab: View {
-  let voice: Synthesis
-  let root: URL
-  let admission: ConcurrencyLimiter
+  let capability: Model.Descriptor.SynthesisCapability?
+  let render: (String) async throws -> SpeechClip
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @Environment(\.scenePhase) private var phase
-  @State private var text = sampleText
+  @State private var text = ""
   @State private var clip: SpeechClip?
   @State private var playback: Task<Void, Never>?
   @State private var message: String?
 
   private func stop() { playback?.cancel() }
 
+  nonisolated static func synthesize(_ text: String, path: URL, entry: String?, limit: Int,
+                                     admission: ConcurrencyLimiter) async throws -> SpeechClip {
+    let owner = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
+    do {
+      let audio = try await owner.prepareSynthesis(entry: entry).synthesize(text)
+      let clip = try SpeechClip(audio.samples, rate: audio.sampleRate)
+      await owner.close()
+      return clip
+    } catch {
+      await owner.close()
+      throw error
+    }
+  }
+
   var body: some View {
-    Section("Text to speech · MMS English · CPU") {
-      TextField("English sentence", text: $text, axis: .vertical)
-      Text("Up to 100 characters · Noncommercial use only").font(.footnote)
+    Section(capability == nil ? "Text to speech · MMS English · CPU" : "Text to speech") {
+      TextField(capability == nil ? "English sentence" : "Text to speak", text: $text)
+        .accessibilityIdentifier("synthesisInput")
+      if let capability {
+        Text("\(text.utf8.count) / \(String(capability.maxUTF8Bytes)) UTF-8 bytes · \(String(capability.sampleRate)) Hz")
+          .font(.footnote).accessibilityIdentifier("synthesisLimit")
+        DisclosureGroup("Supported characters") {
+          Text(verbatim: capability.alphabet)
+          Text("Separators · " + capability.separators.debugDescription)
+          if capability.lowercaseASCII { Text("ASCII letters are converted to lowercase.") }
+        }
+      } else {
+        Text("Noncommercial use only").font(.footnote)
+      }
       Button("Synthesize speech") {
         let input = text
         start {
           message = nil
           clip = nil
-          let speech = try await voice.render(root: root, admission: admission, text: input)
+          let speech = try await render(input)
           try Task.checkCancellation()
           if phase != .background && input == text { clip = speech }
         }
-      }.disabled(playback != nil)
+      }.disabled(playback != nil || text.isEmpty || UInt64(text.utf8.count) > (capability?.maxUTF8Bytes ?? .max))
       if let clip {
         let clock = clip.rate % 1000 == 0 ? "\(clip.rate / 1000) kHz" : "\(clip.rate) Hz"
         Text("Speech ready · \(String(clip.milliseconds)) ms · \(clock) mono").accessibilityIdentifier("speechReady")
@@ -138,10 +162,11 @@ struct SynthesisLab: View {
       }
       if let message { Text(message) }
     }
+    .onAppear { if capability == nil && text.isEmpty { text = sampleText } }
     .onChange(of: text) { _ in stop(); clip = nil; message = nil }
     .onChange(of: phase) {
       if $0 != .active { stop() }
-      if $0 == .background { text = sampleText; clip = nil }
+      if $0 == .background { text = capability == nil ? sampleText : ""; clip = nil }
     }
     .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) {
       if ($0.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt) == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { stop() }
