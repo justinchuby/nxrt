@@ -3160,3 +3160,79 @@ The second control measured 108.20 tok/s for off and 116.82 for high.
 Both differences changed direction. The variation between controls
 exceeded the initial deltas, so these runs establish no reliable
 sampled throughput change.
+
+### Proposal width and verification cost at 4K
+
+Use `9fed8aa75`, Drift Metal on the 64-core M5 Ultra, Q4_K_M and the
+BF16 MTP sidecar. Repeat the 4K Python experiment above (capacity 4,224,
+128 greedy outputs, seeds 42–43, alternating Function and Inline after
+a warmup pair). Set both `--spec-draft-max` and `NXRT_DEVICE_TOKEN_LOOP`
+to the cap and run one process per row. For fixed widths set
+`NXRT_SPEC_DYNAMIC_K=0`. This still permits a one-token proposal when
+the full width exceeds the remaining budget. Run the fixed rows in
+order 2, 1, 3. Report medians over four warm requests, counting tokens
+after the first publication. Counts are per request.
+
+| Policy | Accept / propose | Verify calls | tok/s | First ms | Last ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Adaptive 1, 3 (preceding run) | 74 / 133 | 53 | 138.68 | 1838 | 2755 |
+| Fixed 1 | 56 / 71 | 71 | 142.45 | 1832 | 2727 |
+| Fixed 2 | 72 / 109 | 55 | 148.92 | 1830 | 2684 |
+| Fixed 3 | 79 / 140 | 48 | 143.23 | 1832 | 2719 |
+| Adaptive 1, 2, 3 (experiment) | 77 / 130 | 50 | 140.17 | 1845 | 2752 |
+| Adaptive 1, 2 | 69 / 104 | 58 | 145.60 | 1851 | 2723 |
+| Adaptive 1, 3 (repeat) | 74 / 133 | 53 | 138.24 | 1853 | 2768 |
+
+All policies returned the same 128 greedy IDs (SHA-256 prefix
+`6511de0364`). For fixed two, 127 tokens after first publication at
+148.92 tok/s correspond to about 853 ms. Keeping the same 55 calls
+would require 635 ms at 200 tok/s and 508 ms at 250 tok/s. The
+average budget per call including host overhead falls from 15.51 ms
+to 11.55 and 9.24 ms respectively.
+
+For the adaptive 1, 3 trace enable `NXRT_DRIFT_METAL_TIMING=1`,
+leave range sizing at its default and use seed 42. In the two warm
+requests, each used 13 one-proposal and 40 three-proposal calls.
+The 26 one-proposal GPU intervals (1,700 nodes) had a median of
+11.123 ms. The 80 three-proposal intervals (1,978, 2,011 or 2,012 nodes)
+had a median of 16.834 ms. Their combined sums per request were 817.76
+and 819.37 ms. These intervals include the connected proposer and
+target. They cannot measure target-only verification time. A larger
+proposal batch can save calls while increasing total time. For example,
+fixed three used seven fewer calls than fixed two but generated 31
+more proposals.
+
+For the experiment, change only `DynamicDraftWidth::rungs` to return
+every width from one through the cap when it fits the three-profile
+budget. Keep the original initial width, acceptance updates, cooldown
+and the sparse set for larger caps. This adds a third shape when the
+cap is three. Disable tracing for the short greedy prompt (capacity
+128) and the cache explanation chat (capacity 4,224). Use 96 outputs,
+seeds 42–44 and the high and off templates and sampling policies above.
+
+| Prompt | Adaptive 1, 3 tok/s | Adaptive 1, 2, 3 tok/s |
+| --- | ---: | ---: |
+| Short greedy, control first | 194.09 | 169.71 |
+| Short greedy, experiment first | 199.04 | 190.13 |
+| Chat high, experiment first | 151.13 | 141.98 |
+| Chat off, experiment first | 131.82 | 136.43 |
+
+Short greedy preserved IDs but needed 31 calls instead of 30 and
+89 proposals instead of 86. Each Function and Inline pair agreed
+within a schedule. Changing schedules changed sampled continuations
+for all three seeds in both chat profiles. Treat these as workload
+observations, since the sampler consumes different draws. Keep the
+existing default. The fixed-width result is specific to this prompt
+and cannot establish a general choice of proposal depth.
+
+Repeat the timing trace with fixed two. Each warm request had 54
+two-proposal calls (1,838, 1,871 or 1,872 nodes) and one single-proposal
+tail. The sums of the connected decode GPU intervals were 755.49 and
+758.14 ms. The corresponding wall windows were 862.87 and 853.57 ms.
+Even if all time outside those GPU intervals disappeared, the faster
+GPU sum would imply about 168 tok/s. With unchanged output and call
+counts, reaching 200 tok/s requires cutting at least 120 ms from
+those serial GPU intervals, roughly 16%. This is a lower bound for
+this schedule. The gaps between the wall and GPU measurements include
+instrumentation and synchronization and cannot be assigned to host
+compute alone.
