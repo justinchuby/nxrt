@@ -222,19 +222,31 @@ impl Discovery<'_> {
                     continue;
                 };
                 if spec.supports_sparse_indexed(&attn_shapes, *v_rows, *width) {
-                    let grouped = grouped_source(graph, src_indices, *s_rows, *count, *width)
-                        .filter(|(_, members)| {
-                            members.iter().all(|id| {
-                                !self.layout.skipped_views.contains(id)
-                                    && graph
-                                        .node(*id)
-                                        .output_values()
-                                        .all(|v| self.layout.selection.private_edge(v))
-                            })
-                        });
+                    let private = |id: &NodeId| {
+                        !self.layout.skipped_views.contains(id)
+                            && graph
+                                .node(*id)
+                                .output_values()
+                                .all(|v| self.layout.selection.private_edge(v))
+                    };
+                    let mut grouped = grouped_source(graph, src_indices, *s_rows, *count, *width)
+                        .filter(|(_, members)| members.iter().all(private));
+                    // Absorb the invalid-group sentinel only when both
+                    // intermediate tensors are private to this expansion.
+                    let mut mask = None;
+                    if let Some((source, _)) = &mut grouped
+                        && let Some((indices, scores, members)) =
+                            masked_groups(graph, source.indices)
+                        && members.iter().all(private)
+                    {
+                        source.indices = indices;
+                        source.scores = Some(scores);
+                        mask = Some(members);
+                    }
                     let extra = grouped
                         .iter()
-                        .flat_map(|(_, members)| members.iter().copied());
+                        .flat_map(|(_, members)| members.iter().copied())
+                        .chain(mask.into_iter().flatten());
                     if !admit!(
                         DriftSparseIndices,
                         api,
@@ -250,6 +262,7 @@ impl Discovery<'_> {
                             indices: src_indices,
                             width: *width,
                             grouped: None,
+                            scores: None,
                         },
                     );
                     self.terminal
@@ -382,6 +395,44 @@ impl Discovery<'_> {
     }
 }
 
+// Where(Equal(scores, -inf), -1, indices) discards a whole group
+// before expanding it. Only scalar constants may broadcast here.
+fn masked_groups(g: &Graph, output: ValueId) -> Option<(ValueId, ValueId, [NodeId; 2])> {
+    let producer = |value: ValueId, op: &str| {
+        let node = g.node(g.value(value).producer()?);
+        (node.is_default_domain()
+            && node.op_type == op
+            && node.overload.is_empty()
+            && node.attributes.is_empty()
+            && !node.has_runtime_artifact()
+            && g.effective_opset(node) == Some(29)
+            && node.outputs() == [Some(value)]
+            && nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, node))
+        .then_some(node)
+    };
+    let select = producer(output, "Where")?;
+    let [Some(mask), Some(_), Some(indices)] = *select.inputs() else {
+        return None;
+    };
+    let equal = producer(mask, "Equal")?;
+    let [Some(scores), Some(fill)] = *equal.inputs() else {
+        return None;
+    };
+    let shape = logical_shape(g, output).ok()?;
+    if g.value(mask).dtype() != DataType::Bool
+        || g.value(indices).dtype() != DataType::Int64
+        || g.value(scores).dtype() != DataType::Float32
+        || ![mask, scores, indices]
+            .into_iter()
+            .all(|v| logical_shape(g, v).ok().as_ref() == Some(&shape))
+        || views::constant_i64_tensor(g, select, 1, 0).ok()? != [-1]
+        || crate::drift::packed_rhs_matmul::immutable_f32(g, fill)? != f32::NEG_INFINITY
+    {
+        return None;
+    }
+    Some((indices, scores, [select.id(), equal.id()]))
+}
+
 // Recognize a closed expansion of consecutive keys plus a dynamic tail.
 // Keep the original sparse path when any intermediate escapes the region.
 fn grouped_source(
@@ -451,7 +502,55 @@ fn grouped_source(
             indices,
             width,
             grouped: Some((tail, size)),
+            scores: None,
         },
         [concat, reshape, max, add, mul, unsqueeze],
     ))
+}
+
+#[test]
+fn masked_groups_requires_exact_sentinels_and_matching_shapes() {
+    use nxrt_ir::{TensorData, WeightRef, static_shape};
+    for (fill, invalid, width, expected) in [
+        (f32::NEG_INFINITY, -1_i64, 3, true),
+        (-2.0, -1, 3, false),
+        (f32::NEG_INFINITY, 0, 3, false),
+        (f32::NEG_INFINITY, -1, 1, false),
+    ] {
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 29);
+        let mut constant = |dtype, bytes| {
+            let id = g.create_value(dtype, static_shape([]));
+            g.set_initializer(
+                id,
+                WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                    dtype,
+                    vec![],
+                    bytes,
+                ))),
+            );
+            id
+        };
+        let infinity = constant(DataType::Float32, fill.to_le_bytes().to_vec());
+        let sentinel = constant(DataType::Int64, invalid.to_le_bytes().to_vec());
+        let scores = g.create_value(DataType::Float32, static_shape([1, 2, width]));
+        let indices = g.create_value(DataType::Int64, static_shape([1, 2, 3]));
+        g.add_input(scores);
+        g.add_input(indices);
+        let mask = g.create_value(DataType::Bool, static_shape([1, 2, width]));
+        let out = g.create_value(DataType::Int64, static_shape([1, 2, 3]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Equal",
+            vec![Some(scores), Some(infinity)],
+            vec![mask],
+        ));
+        g.insert_node(Node::new(
+            NodeId(1),
+            "Where",
+            vec![Some(mask), Some(sentinel), Some(indices)],
+            vec![out],
+        ));
+        assert_eq!(masked_groups(&g, out).is_some(), expected);
+    }
 }

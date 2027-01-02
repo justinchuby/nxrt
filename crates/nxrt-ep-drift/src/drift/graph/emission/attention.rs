@@ -119,6 +119,10 @@ impl Emitter<'_, '_> {
                         .map(|v| (v, size))
                 })
                 .transpose()?;
+            let scores = source
+                .scores
+                .map(|id| bind_value(graph, &mut self.builder, &mut self.inputs.values, id))
+                .transpose()?;
             let src_indices = bind_value(
                 graph,
                 &mut self.builder,
@@ -130,6 +134,7 @@ impl Emitter<'_, '_> {
                 &src_indices,
                 width,
                 tail.as_ref().map(|(v, size)| (v, *size)),
+                scores.as_ref(),
             )?;
             attention
                 .emit_graph_sparse_indexed(

@@ -233,7 +233,7 @@ fn sole_user(graph: &Graph, input: ValueId, slot: u32) -> Option<&Node> {
     (*actual_slot == slot).then(|| graph.node(*id))
 }
 
-fn immutable_f32(graph: &Graph, id: ValueId) -> Option<f32> {
+pub(super) fn immutable_f32(graph: &Graph, id: ValueId) -> Option<f32> {
     if !graph.is_constant_initializer(id) {
         return None;
     }

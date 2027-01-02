@@ -23,6 +23,8 @@ pub(in crate::drift::graph) struct Sparse {
 #[derive(Clone, Copy)]
 pub(in crate::drift::graph) struct SparseSource {
     pub grouped: Option<(ValueId, usize)>,
+    /// Group IDs with a score of negative infinity are invisible.
+    pub scores: Option<ValueId>,
     pub indices: ValueId,
     pub width: usize,
 }
@@ -32,6 +34,7 @@ impl Sparse {
         inputs[3] = Some(source.indices);
         if let Some((tail, _)) = source.grouped {
             inputs.push(Some(tail));
+            inputs.extend(source.scores.map(Some));
         }
         let mut call = private(n, "SparseAttention").with_inputs(inputs);
         call.attributes
@@ -47,9 +50,9 @@ impl Operator<'_> for Sparse {
     fn decode(g: &Graph, n: &Node) -> Option<Self> {
         if !header(g, n)
             || n.op_type != "SparseAttention"
-            || !matches!(n.inputs().len(), 4 | 5)
+            || !matches!(n.inputs().len(), 4..=6)
             || n.inputs().iter().any(Option::is_none)
-            || (n.inputs().len() == 5) != n.attr("group_size").is_some()
+            || (n.inputs().len() >= 5) != n.attr("group_size").is_some()
             || n.outputs().len() != 1
         {
             return None;
@@ -69,7 +72,14 @@ impl Operator<'_> for Sparse {
         {
             return None;
         }
-        let grouped = if n.inputs().len() == 5 {
+        let scores = n.inputs().get(5).copied().flatten();
+        if let Some(id) = scores
+            && (g.value(id).dtype() != DataType::Float32
+                || logical_shape(g, id).ok()? != [1, rows, count])
+        {
+            return None;
+        }
+        let grouped = if n.inputs().len() >= 5 {
             let size = usize::try_from(parent.attributes.remove("group_size")?.as_int()?).ok()?;
             let tail = n.inputs()[4]?;
             let [1, r, len] = *logical_shape(g, tail).ok()?.as_slice() else {
@@ -98,6 +108,7 @@ impl Operator<'_> for Sparse {
                     indices,
                     width,
                     grouped,
+                    scores,
                 },
             })
     }

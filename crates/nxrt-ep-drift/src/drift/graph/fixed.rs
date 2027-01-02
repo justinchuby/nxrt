@@ -127,7 +127,7 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
                 return slot == 1
                     && matches!(
                         source.op_type.as_str(),
-                        "Unsqueeze" | "Reshape" | "Max" | "Mul" | "Add"
+                        "Unsqueeze" | "Reshape" | "Max" | "Mul" | "Add" | "Equal" | "Where"
                     );
             }
             "RoutedExpert" | "SharedDown" | "NormalizedRouter" => {
