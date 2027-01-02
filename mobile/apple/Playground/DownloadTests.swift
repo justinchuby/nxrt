@@ -578,6 +578,23 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testHow2SignDecode() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("how2sign-decode")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path))
+    let rgb = Tensor(dataType: 2, shape: [8, 128, 128, 3],
+                     bytes: try Data(contentsOf: root.appendingPathComponent("frames.rgb")))
+    let expected = try Tensor(dataType: 7, shape: [1, 17],
+                              bytes: Data(contentsOf: root.appendingPathComponent("tokens.i64"))).int64s()
+    try await Model.withInspected(root.appendingPathComponent("workflow"), maxLoadBytes: 550_000_000) { owner in
+      let model = try await owner.prepareTensors(entry: "translate")
+      let outputs = try await model.run(["rgb": rgb], outputs: ["tokens"])
+      let result = try XCTUnwrap(outputs["tokens"])
+      XCTAssertEqual(result.shape, [1, 17])
+      XCTAssertEqual(try result.int64s(), expected)
+    }
+  }
+
+  @MainActor
   func testHow2SignFrontend() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("how2sign-fixtures")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path))
