@@ -2274,3 +2274,37 @@ For the two-slot trace, sum the 47 two-step calls and the final
 including 543.29 ms of GPU execution and 4.66 ms of port binding.
 At 180 tok/s the entire budget is 527.78 ms. Even with all non-GPU
 time removed, GPU work would need to fall by 15.52 ms in this trace.
+
+### Compare stop IDs in parallel
+
+For a two-step window, the first selected ID determines whether to
+publish one or two tokens. Multiple stop IDs used to add Equal, Not
+and And for each entry. Compare the INT64 ID to the full list once,
+then reduce the cast boolean mask along the last axis. The original
+finite-score predicate still gates publication. Single stops retain
+a scalar comparison and empty lists use just the validity check.
+
+Repeat the [ordinary greedy protocol](#ordinary-decode-time-budget-on-m5-ultra)
+on M5 Ultra with the plugin used for the preceding loop experiment.
+Compare the CLI at `a68408e16` with the updated CLI based on
+`b45a561d9`. Use 12 tokens and Metal timing. Exclude both warmups.
+Over 120 warm two-step invocations, dispatches fell from 1,141 to
+1,130. The final single step stayed at 562. GPU medians were 11.040
+and 11.063 ms per window. The trace shows less submitted work without
+an established throughput gain.
+
+With timing off, repeat the 96-token [chat profiles](qwen4-sampling.md#reproduce-the-comparison)
+with seeds 42–53. Each cell is the median Function rate in tok/s
+over 12 warm requests in its own process. Both updated runs matched
+the control on IDs, publication sizes and speculative counters for
+every seed.
+
+| Profile | Updated | Control | Updated repeat |
+| --- | ---: | ---: | ---: |
+| Thinking | 145.81 | 152.48 | 151.64 |
+| Non-thinking | 145.46 | 150.88 | 151.51 |
+
+Separate greedy processes returned identical outputs at 160.87
+(updated) and 146.90 tok/s (control). The variation between runs
+limits conclusions about speed. The benefit here is a fixed number
+of predicate nodes for any admitted list of two or more IDs.
