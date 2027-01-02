@@ -1,11 +1,15 @@
 package ai.nxrt
 
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -138,14 +142,19 @@ internal suspend fun <T : Any> kotlinx.coroutines.flow.FlowCollector<T>.stream(
             val cancellation = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
                 try { awaitCancellation() } finally { StreamNative.cancel(run) }
             }
+            val reading = AtomicBoolean(true)
             val producer = launch(Dispatchers.IO) {
                 try {
                     produce(run)
+                    currentCoroutineContext().ensureActive()
                     StreamNative.finish(run)
                 } catch (_: InputClosed) {
                     // The reader owns the terminal result.
-                } catch (error: Throwable) {
-                    StreamNative.cancel(run)
+                } catch (error: CancellationException) {
+                    // A cancelled child normally leaves its parent running.
+                    // Propagate source cancellation to both native waits and a
+                    // suspended collector, except during reader-owned teardown.
+                    if (reading.get()) this@coroutineScope.cancel(error)
                     throw error
                 }
             }
@@ -155,6 +164,7 @@ internal suspend fun <T : Any> kotlinx.coroutines.flow.FlowCollector<T>.stream(
                     emit(event)
                 }
             } finally {
+                reading.set(false)
                 StreamNative.cancel(run)
                 producer.cancel()
                 cancellation.cancel()

@@ -837,7 +837,11 @@ extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_StreamNative_uploadNext(
             int32_t status = 0;
             check(env, nxrt_upload_next(r.run, outputs.values.data(), outputs.values.size(), &status));
             if (status == 1) return copyOutputs(env, outputs);
-            if (status == 3) throw std::length_error("Tensor upload cancelled");
+            if (status == 3) {
+                env->ThrowNew(required(env->FindClass("java/util/concurrent/CancellationException")),
+                              "Tensor upload cancelled");
+                return nullptr;
+            }
             if (status) return nullptr;
             check(env, nxrt_stream_wait(r.output));
         }
@@ -883,7 +887,11 @@ extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_StreamNative_nextTensor(
             int32_t status = 0;
             check(env, nxrt_stream_next_tensor(r.run, &result.values[0], &status));
             if (status == 1) return required(env->GetObjectArrayElement(copyOutputs(env, result), 0));
-            if (status == 3) throw std::runtime_error("Tensor stream cancelled");
+            if (status == 3) {
+                env->ThrowNew(required(env->FindClass("java/util/concurrent/CancellationException")),
+                              "Tensor stream cancelled");
+                return nullptr;
+            }
             if (status) return nullptr;
             check(env, nxrt_stream_wait(r.output));
         }
