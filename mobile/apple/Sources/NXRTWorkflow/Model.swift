@@ -33,7 +33,17 @@ public final class Model: Sendable {
     /// Declared ports of a finite tensor program or direct projection.
     public let tensors: TensorPorts?
     /// Interfaces accepting source RGB with package-defined geometry.
-    public enum ImageTask: Sendable { case classification, foreground, semanticSegmentation }
+    public enum ImageTask: Sendable { case classification, foreground, semanticSegmentation, promptableSegmentation }
+    public let promptable: PromptableCapability?
+
+    public struct PromptableCapability: Decodable, Sendable {
+      public let rgb: Port
+      public let edits: [String]
+      public let pointCounts: [String: Dimension]
+      private enum CodingKeys: String, CodingKey {
+        case rgb, edits, pointCounts = "point_counts"
+      }
+    }
     public let semantic: SemanticCapability?
 
     public struct SemanticCapability: Decodable, Sendable {
@@ -174,7 +184,15 @@ public final class Model: Sendable {
         semantic = nil
       }
       var labeled = false
-      if semantic != nil {
+      if version == 1, availability.status == "needs_preparation", contract == "pkg.nxrt.promptable_segmentation" {
+        promptable = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(PromptableCapability.self, forKey: .io)
+      } else {
+        promptable = nil
+      }
+      if promptable != nil {
+        imageTask = .promptableSegmentation
+      } else if semantic != nil {
         imageTask = .semanticSegmentation
       } else if version == 1, availability.status == "needs_preparation",
          contract == "pkg.nxrt.classification" || contract == "pkg.nxrt.foreground" {
@@ -456,6 +474,15 @@ public final class Model: Sendable {
     Synthesizer(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.synthesis.characters"))
   }
 
+  public func preparePromptableSegmentation(entry: String? = nil) async throws -> PromptableSegmentationModel {
+    let choices = descriptors.filter { $0.promptable != nil && (entry == nil || $0.entry == entry) }
+    guard choices.count == 1, let choice = choices.first, let capability = choice.promptable else {
+      throw NXRTError("Select one available promptable segmentation interface.")
+    }
+    return PromptableSegmentationModel(capability: capability,
+      tensors: try await prepareTensors(entry: choice.entry, contract: choice.contract))
+  }
+
   public func prepareSemanticSegmentation(entry: String? = nil) async throws -> SemanticSegmentationModel {
     let choices = descriptors.filter { $0.semantic != nil && (entry == nil || $0.entry == entry) }
     guard choices.count == 1, let choice = choices.first, let capability = choice.semantic else {
@@ -636,6 +663,63 @@ public struct ForegroundModel: Sendable {
   }
 
   public func close() async { await tensors.close() }
+}
+
+/// One oriented image at a time. Closing the owner releases its features and feedback.
+public struct PromptableSegmentationModel: Sendable {
+  public let capability: Model.Descriptor.PromptableCapability
+  fileprivate let tensors: TensorModel
+
+  public func encode(_ rgb: Tensor) async throws -> PromptImage {
+    let result = try await tensors.run(["rgb": rgb], outputs: ["revision"])
+    guard let revision = result["revision"] else { throw NXRTError("Missing encoded image revision.") }
+    return PromptImage(tensors: tensors, revision: revision, mask: nil)
+  }
+
+  public func close() async { await tensors.close() }
+}
+
+/// Use the returned image for the next edit. Older revisions become stale.
+public struct PromptImage: Sendable {
+  public struct Point: Sendable {
+    public let x, y: Float
+    public let include: Bool
+    public init(x: Float, y: Float, include: Bool) { self.x = x; self.y = y; self.include = include }
+  }
+
+  public struct Box: Sendable {
+    public let left, top, right, bottom: Float
+    public init(left: Float, top: Float, right: Float, bottom: Float) {
+      self.left = left; self.top = top; self.right = right; self.bottom = bottom
+    }
+  }
+
+  fileprivate let tensors: TensorModel
+  private let revision: Tensor
+  /// Source-aligned float32 [1,H,W] probabilities, absent before the first edit.
+  public let mask: Tensor?
+
+  fileprivate init(tensors: TensorModel, revision: Tensor, mask: Tensor?) {
+    self.tensors = tensors; self.revision = revision; self.mask = mask
+  }
+
+  /// Coordinates use the oriented photo edges in [0,1]. Supply the complete prompt.
+  public func edit(points: [Point] = [], box: Box? = nil, refine: Bool = false) async throws -> PromptImage {
+    var inputs = [refine ? "previous" : "revision": revision]
+    if !points.isEmpty {
+      let n = Int64(points.count)
+      inputs["points"] = Tensor(points.flatMap { [$0.x, $0.y] }, shape: [n, 2])
+      inputs["labels"] = try Tensor(int64: points.map { $0.include ? 1 : 0 }, shape: [n])
+    }
+    if let box {
+      inputs["box"] = Tensor([box.left, box.top, box.right, box.bottom], shape: [4])
+    }
+    let result = try await tensors.run(inputs, outputs: ["mask", "revision"])
+    guard let mask = result["mask"], let next = result["revision"] else {
+      throw NXRTError("Missing prompt mask or revision. Re-encode the photo.")
+    }
+    return PromptImage(tensors: tensors, revision: next, mask: mask)
+  }
 }
 
 public struct SemanticSegmentationModel: Sendable {

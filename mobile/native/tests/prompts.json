@@ -1,0 +1,206 @@
+{
+  "schema_version": "v3",
+  "interfaces": {
+    "photo": {
+      "contract": "pkg.nxrt.promptable_segmentation@1",
+      "programs": {
+        "encode": "vision",
+        "points": "first",
+        "box": "rectangle",
+        "refine_points": "again"
+      }
+    }
+  },
+  "components": {
+    "edit": {
+      "graph": "prompts.onnx.textproto"
+    }
+  },
+  "programs": {
+    "vision": {
+      "inputs": {
+        "rgb": {
+          "dtype": "uint8",
+          "shape": [1, 1, 2, 3]
+        }
+      },
+      "constants": {
+        "value": {
+          "dtype": "float32",
+          "shape": [1, 1, 2],
+          "fill": 0.75
+        }
+      },
+      "outputs": {
+        "features": {
+          "dtype": "float32",
+          "shape": [1, 1, 2]
+        }
+      },
+      "body": [
+        {
+          "emit": {
+            "output": "features",
+            "value": "value"
+          }
+        }
+      ]
+    },
+    "rectangle": {
+      "inputs": {
+        "features": {
+          "dtype": "float32",
+          "shape": [1, 1, 2]
+        },
+        "size": {
+          "dtype": "int64",
+          "shape": [2]
+        },
+        "box": {
+          "dtype": "float32",
+          "shape": [4]
+        }
+      },
+      "outputs": {
+        "mask": {
+          "dtype": "float32",
+          "shape": [1, 1, 2]
+        },
+        "feedback": {
+          "dtype": "float32",
+          "shape": [1, 1, 2]
+        }
+      },
+      "body": [
+        {
+          "emit": {
+            "output": "mask",
+            "value": "features"
+          }
+        },
+        {
+          "emit": {
+            "output": "feedback",
+            "value": "features"
+          }
+        }
+      ]
+    },
+    "first": {
+      "inputs": {
+        "features": {
+          "dtype": "float32",
+          "shape": [1, 1, 2]
+        },
+        "size": {
+          "dtype": "int64",
+          "shape": [2]
+        },
+        "points": {
+          "dtype": "float32",
+          "shape": [1, 2]
+        },
+        "labels": {
+          "dtype": "int64",
+          "shape": [1]
+        }
+      },
+      "outputs": {
+        "mask": {
+          "dtype": "float32",
+          "shape": [1, 1, 2]
+        },
+        "feedback": {
+          "dtype": "float32",
+          "shape": [1, 1, 2]
+        }
+      },
+      "body": [
+        {
+          "invoke": {
+            "component": "edit",
+            "inputs": {
+              "base": "features",
+              "xy": "points"
+            },
+            "outputs": {
+              "out": "prediction"
+            }
+          }
+        },
+        {
+          "emit": {
+            "output": "mask",
+            "value": "prediction"
+          }
+        },
+        {
+          "emit": {
+            "output": "feedback",
+            "value": "prediction"
+          }
+        }
+      ]
+    },
+    "again": {
+      "inputs": {
+        "features": {
+          "dtype": "float32",
+          "shape": [1, 1, 2]
+        },
+        "size": {
+          "dtype": "int64",
+          "shape": [2]
+        },
+        "points": {
+          "dtype": "float32",
+          "shape": [1, 2]
+        },
+        "labels": {
+          "dtype": "int64",
+          "shape": [1]
+        },
+        "feedback": {
+          "dtype": "float32",
+          "shape": [1, 1, 2]
+        }
+      },
+      "outputs": {
+        "mask": {
+          "dtype": "float32",
+          "shape": [1, 1, 2]
+        },
+        "feedback": {
+          "dtype": "float32",
+          "shape": [1, 1, 2]
+        }
+      },
+      "body": [
+        {
+          "invoke": {
+            "component": "edit",
+            "inputs": {
+              "base": "feedback",
+              "xy": "points"
+            },
+            "outputs": {
+              "out": "prediction"
+            }
+          }
+        },
+        {
+          "emit": {
+            "output": "mask",
+            "value": "prediction"
+          }
+        },
+        {
+          "emit": {
+            "output": "feedback",
+            "value": "prediction"
+          }
+        }
+      ]
+    }
+  }
+}

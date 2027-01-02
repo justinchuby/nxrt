@@ -424,6 +424,42 @@ under Application Support or Android no_backup. Set its `title` file to
 `PlaygroundUITests/testPackageClassIDs` on iOS or `PlaygroundTest#packagePhoto`
 and `PlaygroundTest#packageClassIds` with `-e visionUI true` on Android.
 
+## Select a region with points or a box
+
+Open an installed package with a [promptable image interface](../specs/contracts/CATALOGUE.md#promptable-image-segmentation)
+in **Segment a photo**. Choose **Mark sample photo** or **Choose photo to mark**.
+Tap **Include** or **Exclude** and mark the photo. For **Box**, tap two
+opposite corners. **Apply** uses the current marks on the encoded photo.
+**Refine** also uses feedback from the last successful prediction. Each
+submission supplies a complete prompt. **Clear marks** discards pending
+marks and **Done** closes the editor and releases the encoded image.
+
+Inside `Model.withInspected`, select a descriptor with `promptable` and
+supply oriented uint8 RGB `[1,H,W,3]` matching its RGB port. Check
+`capability.edits` and `pointCounts` first. These examples assume the
+package accepts one point. Coordinates are fractions of the photo extent
+from the top left. Keep the latest returned image for each successive
+edit. Reusing a stale revision fails.
+
+```swift
+let editor = try await model.preparePromptableSegmentation(entry: descriptor.entry)
+var image = try await editor.encode(rgb)
+image = try await image.edit(points: [.init(x: 0.3, y: 0.5, include: true)])
+let probabilities = try image.mask?.floats()
+```
+
+```kotlin
+val editor = model.preparePromptableSegmentation(descriptor.entry)
+var image = editor.encode(rgb)
+image = image.edit(listOf(PromptImage.Point(0.3f, 0.5f, true)))
+val probabilities = image.mask?.toFloatArray()
+```
+
+The float32 mask has shape `[1,H,W]` in source coordinates. The Playground
+highlights probabilities of at least 0.5. The shared `native/tests/prompts.json`
+fixture checks revision handling and numerical feedback on a synthetic
+two-pixel image. It does not measure the quality of a trained segmenter.
+
 ## Label regions in a photo
 
 Open a package declaring [semantic segmentation](../specs/contracts/CATALOGUE.md#semantic-segmentation)

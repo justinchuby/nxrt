@@ -1,6 +1,18 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.PromptImage
+import ai.nxrt.ModelStore
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color as Ink
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.window.Dialog
+import kotlinx.coroutines.channels.Channel
 import ai.nxrt.Tensor
 import android.content.Context
 import android.graphics.*
@@ -11,7 +23,6 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.layout.size
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -458,5 +469,172 @@ internal fun SamplingLab(capability: Model.SeededNormalCapability?, idle: Boolea
         OutlinedButton({ draw(if (preview.seed == 1L) seeds.last else preview.seed - 1) }, enabled = idle) {
             Text(if (capability == null) "Previous pattern" else "Previous seed")
         }
+    }
+}
+
+internal data class PromptDraft(val points: List<PromptImage.Point> = emptyList(), val corner: Offset? = null,
+                                val box: PromptImage.Box? = null) {
+    val role get() = if (box == null) "points" else if (points.isEmpty()) "box" else "points_box"
+
+    fun mark(p: Offset, tool: String): PromptDraft {
+        if (p.x !in 0f..1f || p.y !in 0f..1f) return this
+        if (tool != "Box") return copy(points = points + PromptImage.Point(p.x, p.y, tool == "Include"))
+        if (corner == null) return copy(corner = p, box = null)
+        if (p.x == corner.x || p.y == corner.y) return this
+        return copy(corner = null, box = PromptImage.Box(minOf(p.x, corner.x), minOf(p.y, corner.y),
+            maxOf(p.x, corner.x), maxOf(p.y, corner.y)))
+    }
+
+    fun ready(capability: Model.PromptableCapability, edit: String): Boolean {
+        if (edit !in capability.edits || corner != null || (box == null && points.isEmpty())) return false
+        val n = capability.pointCounts[edit] as? Model.Dimension.Fixed
+        return n == null || n.size == points.size.toLong()
+    }
+}
+
+@Composable
+internal fun PromptLab(root: File, source: VisionSource.Package, capability: Model.PromptableCapability,
+                       lifecycle: Lifecycle, idle: Boolean) {
+    var photo by remember { mutableStateOf<Uri?>(null) }
+    var showing by remember { mutableStateOf(false) }
+    val picker = rememberLauncherForActivityResult(PickVisualMedia()) {
+        if (it != null) { photo = it; showing = true }
+    }
+    Button({ photo = null; showing = true }, enabled = idle) { Text("Mark sample photo") }
+    OutlinedButton({ picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }, enabled = idle) {
+        Text("Choose photo to mark")
+    }
+    if (showing) {
+        DisposableEffect(lifecycle) {
+            val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) showing = false }
+            lifecycle.addObserver(observer)
+            onDispose { lifecycle.removeObserver(observer) }
+        }
+        Dialog(onDismissRequest = { showing = false }) {
+            Surface(shape = MaterialTheme.shapes.large) {
+                PromptEditor(root, source, capability, photo) { showing = false }
+            }
+        }
+    }
+}
+
+private fun overlayPrompt(photo: Bitmap, mask: Tensor): Bitmap {
+    val scores = mask.toFloatArray()
+    require(scores.size == photo.width * photo.height) { "Mask and source sizes differ." }
+    val pixels = IntArray(scores.size)
+    photo.getPixels(pixels, 0, photo.width, 0, 0, photo.width, photo.height)
+    scores.forEachIndexed { i, score ->
+        if (score >= .5f) {
+            val p = pixels[i]
+            pixels[i] = Color.rgb(Color.red(p) / 2, (Color.green(p) + 230) / 2, (Color.blue(p) + 210) / 2)
+        }
+    }
+    return Bitmap.createBitmap(pixels, photo.width, photo.height, Bitmap.Config.ARGB_8888)
+}
+
+@Composable
+private fun PromptEditor(root: File, source: VisionSource.Package, capability: Model.PromptableCapability,
+                         uri: Uri?, dismiss: () -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val host = LocalAdmission.current
+    val commands = remember { Channel<Pair<PromptDraft, Boolean>>(1) }
+    var preview by remember { mutableStateOf<Bitmap?>(null) }
+    var draft by remember { mutableStateOf(PromptDraft()) }
+    var tool by remember { mutableStateOf(if ("points" in capability.edits) "Include" else "Box") }
+    var busy by remember { mutableStateOf(true) }
+    var applied by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(root, source.entry, uri) {
+        try {
+            withContext(Dispatchers.IO) {
+                val photo = context.photo(uri, crop = null)
+                ModelStore.withLease(root) {
+                    Model.withInspected(source.open().absolutePath, source.limit, host) { owner ->
+                        val model = owner.preparePromptableSegmentation(source.entry)
+                        var current = model.encode(photo.input())
+                        withContext(Dispatchers.Main) { preview = photo; busy = false }
+                        for ((request, refine) in commands) {
+                            try {
+                                current = current.edit(request.points, request.box, refine)
+                                val image = overlayPrompt(photo, checkNotNull(current.mask))
+                                withContext(Dispatchers.Main) {
+                                    preview = image
+                                    applied = true
+                                    draft = PromptDraft()
+                                    busy = false
+                                }
+                            } catch (e: CancellationException) { throw e }
+                            catch (e: Exception) { withContext(Dispatchers.Main) { message = e.message; busy = false } }
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { message = e.message; busy = false }
+    }
+    fun submit(refine: Boolean) {
+        if (commands.trySend(draft to refine).isSuccess) { busy = true; message = null }
+    }
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Mark a region", style = MaterialTheme.typography.titleLarge)
+        preview?.let { image ->
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                for (name in listOf("Include", "Exclude", "Box")) {
+                    val role = if (name == "Box") "box" else "points"
+                    if (capability.edits.any { it.contains(role) }) {
+                        FilterChip(tool == name, { tool = name }, { Text(name) }, enabled = !busy)
+                    }
+                }
+            }
+            Text(if (tool == "Box") "Tap two opposite corners." else "Tap the photo to mark a point.")
+            Box(Modifier.fillMaxWidth().aspectRatio(image.width.toFloat() / image.height)) {
+                Image(image.asImageBitmap(), "Interactive mask", Modifier.matchParentSize())
+                androidx.compose.foundation.Canvas(Modifier.matchParentSize().pointerInput(tool, busy) {
+                    if (!busy) detectTapGestures { p ->
+                        if (p.x in 0f..size.width.toFloat() && p.y in 0f..size.height.toFloat()) {
+                            draft = draft.mark(Offset(p.x / size.width, p.y / size.height), tool)
+                        }
+                    }
+                }) {
+                    for (p in draft.points) {
+                        val center = Offset(p.x * size.width, p.y * size.height)
+                        drawCircle(if (p.include) Ink(0xff047771) else Ink.Red, 9.dp.toPx(), center)
+                        val dx = Offset(5.dp.toPx(), 0f)
+                        val dy = Offset(0f, 5.dp.toPx())
+                        drawLine(Ink.White, center - dx, center + dx, 2.dp.toPx())
+                        if (p.include) drawLine(Ink.White, center - dy, center + dy, 2.dp.toPx())
+                    }
+                    draft.corner?.let { drawCircle(Ink.Yellow, 5.dp.toPx(), Offset(it.x * size.width, it.y * size.height)) }
+                    draft.box?.let { b ->
+                        drawRect(Ink.Yellow, Offset(b.left * size.width, b.top * size.height),
+                            androidx.compose.ui.geometry.Size((b.right - b.left) * size.width, (b.bottom - b.top) * size.height),
+                            style = Stroke(2.dp.toPx()))
+                    }
+                }
+            }
+            Text("${draft.points.size} points" + if (draft.box != null) " · 1 box" else "")
+            val required = capability.pointCounts[draft.role] as? Model.Dimension.Fixed
+            when {
+                draft.corner != null -> Text("Tap the opposite corner to finish the box.")
+                draft.role !in capability.edits -> Text(if (draft.role == "points_box")
+                    "Clear marks and use points or a box separately." else "Mark both a box and a point.")
+                required != null && required.size != draft.points.size.toLong() ->
+                    Text("Apply requires exactly ${required.size} point(s).")
+            }
+            TextButton({ draft = PromptDraft() }, enabled = !busy) { Text("Clear marks") }
+            Row {
+                if (draft.role in capability.edits) {
+                    Button({ submit(false) }, enabled = !busy && draft.ready(capability, draft.role)) { Text("Apply") }
+                }
+                val refine = "refine_${draft.role}"
+                if (applied && refine in capability.edits) {
+                    OutlinedButton({ submit(true) }, enabled = !busy && draft.ready(capability, refine)) { Text("Refine") }
+                }
+            }
+        }
+        if (busy) Text(if (preview == null) "Encoding photo…" else "Updating mask…")
+        message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        TextButton(dismiss) { Text("Done") }
     }
 }

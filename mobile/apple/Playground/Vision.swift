@@ -3,6 +3,7 @@ import CoreTransferable
 import ImageIO
 import NXRT
 import NXRTWorkflow
+import NXRTModelSource
 import NXRTHub
 import PhotosUI
 import SwiftUI
@@ -515,5 +516,199 @@ struct SamplePreview: Sendable {
                               provider: data, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     else { return nil }
     return (image, values.lazy.filter { $0 > 0.5 }.count)
+  }
+}
+
+struct PromptLab: View {
+  let root: URL
+  let source: VisionSource
+  let admission: ConcurrencyLimiter
+  let capability: Model.Descriptor.PromptableCapability
+  @State private var item: PhotosPickerItem?
+  @State private var showing = false
+
+  var body: some View {
+    Button("Mark sample photo") { item = nil; showing = true }
+    PhotosPicker("Choose photo to mark", selection: $item, matching: .images)
+      .onChange(of: item) { if $0 != nil { showing = true } }
+      .sheet(isPresented: $showing, onDismiss: { item = nil }) {
+        PromptEditor(lab: self, item: item)
+      }
+  }
+}
+
+struct PromptDraft {
+  var points: [PromptImage.Point] = []
+  var corner: CGPoint?
+  var box: PromptImage.Box?
+
+  var role: String {
+    box == nil ? "points" : points.isEmpty ? "box" : "points_box"
+  }
+
+  func ready(_ capability: Model.Descriptor.PromptableCapability, refine: Bool = false) -> Bool {
+    let edit = refine ? "refine_" + role : role
+    guard capability.edits.contains(edit), corner == nil, box != nil || !points.isEmpty else { return false }
+    if case .fixed(let n) = capability.pointCounts[edit] { return n == points.count }
+    return true
+  }
+
+  mutating func mark(_ p: CGPoint, tool: Int) {
+    guard (0...1).contains(p.x), (0...1).contains(p.y) else { return }
+    if tool == 2 {
+      box = nil
+      if let start = corner {
+        guard p.x != start.x && p.y != start.y else { return }
+        box = .init(left: Float(min(start.x, p.x)), top: Float(min(start.y, p.y)),
+                    right: Float(max(start.x, p.x)), bottom: Float(max(start.y, p.y)))
+        corner = nil
+      } else { corner = p }
+    } else {
+      points.append(.init(x: Float(p.x), y: Float(p.y), include: tool == 0))
+    }
+  }
+}
+
+private struct PromptEditor: View {
+  let lab: PromptLab
+  let item: PhotosPickerItem?
+  @Environment(\.dismiss) private var dismiss
+  @Environment(\.scenePhase) private var phase
+  @State private var preview: CGImage?
+  @State private var draft = PromptDraft()
+  @State private var tool = 0
+  @State private var applied = false
+  @State private var busy = true
+  @State private var message: String?
+  @State private var commands: AsyncStream<Edit>.Continuation?
+
+  private struct Edit: Sendable {
+    let draft: PromptDraft
+    let refine: Bool
+  }
+
+  var body: some View {
+    NavigationStack {
+      ScrollView {
+        VStack(spacing: 16) {
+          if let preview {
+            let roles = lab.capability.edits
+            Picker("Mark", selection: $tool) {
+              if roles.contains(where: { $0.contains("points") }) {
+                Text("Include").tag(0)
+                Text("Exclude").tag(1)
+              }
+              if roles.contains(where: { $0.contains("box") }) { Text("Box").tag(2) }
+            }.pickerStyle(.segmented)
+            Text(tool == 2 ? "Tap two opposite corners." : "Tap the photo to mark a point.")
+            canvas(preview)
+            if draft.corner != nil {
+              Text("Tap the opposite corner to finish the box.")
+            } else if !roles.contains(draft.role) {
+              Text(draft.role == "points_box" ? "Clear marks and use points or a box separately."
+                   : "Mark both a box and a point.")
+            } else if case .fixed(let n) = lab.capability.pointCounts[draft.role], n != draft.points.count {
+              Text("Apply requires exactly \(n) point(s).")
+            }
+            Text("\(draft.points.count) points" + (draft.box == nil ? "" : " · 1 box"))
+            HStack {
+              Button("Clear marks") { draft = PromptDraft() }
+              if roles.contains(draft.role) {
+                Button("Apply") { submit(false) }.buttonStyle(.borderedProminent).disabled(!draft.ready(lab.capability))
+              }
+              if applied && roles.contains("refine_" + draft.role) {
+                Button("Refine") { submit(true) }.disabled(!draft.ready(lab.capability, refine: true))
+              }
+            }
+          }
+          if busy { ProgressView(preview == nil ? "Encoding photo…" : "Updating mask…") }
+          if let message { Text(message).foregroundStyle(.red) }
+        }.padding().disabled(busy)
+      }
+      .navigationTitle("Mark a region")
+      .toolbar { Button("Done") { dismiss() } }
+    }
+    .task { await run() }
+    .onChange(of: phase) { if $0 == .background { dismiss() } }
+    .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in dismiss() }
+    .onDisappear { commands?.finish() }
+  }
+
+  private func submit(_ refine: Bool) {
+    busy = true
+    message = nil
+    commands?.yield(Edit(draft: draft, refine: refine))
+  }
+
+  private func canvas(_ image: CGImage) -> some View {
+    Image(image, scale: 1, label: Text("Interactive mask")).resizable()
+      .aspectRatio(CGFloat(image.width) / CGFloat(image.height), contentMode: .fit)
+      .overlay {
+        GeometryReader { proxy in
+          let size = proxy.size
+          ZStack(alignment: .topLeading) {
+            Color.clear
+            ForEach(draft.points.indices, id: \.self) { i in
+              let p = draft.points[i]
+              Image(systemName: p.include ? "plus.circle.fill" : "minus.circle.fill")
+                .foregroundStyle(.white, p.include ? .green : .red)
+                .position(x: CGFloat(p.x) * size.width, y: CGFloat(p.y) * size.height)
+            }
+            if let c = draft.corner {
+              Circle().fill(.yellow).frame(width: 10, height: 10)
+                .position(x: c.x * size.width, y: c.y * size.height)
+            }
+            if let b = draft.box {
+              Rectangle().stroke(.yellow, lineWidth: 2)
+                .frame(width: CGFloat(b.right - b.left) * size.width, height: CGFloat(b.bottom - b.top) * size.height)
+                .offset(x: CGFloat(b.left) * size.width, y: CGFloat(b.top) * size.height)
+            }
+          }.contentShape(Rectangle()).onTapGesture { point in
+            guard size.width > 0 && size.height > 0 else { return }
+            draft.mark(CGPoint(x: point.x / size.width, y: point.y / size.height), tool: tool)
+          }
+        }
+      }
+  }
+
+  @MainActor private func run() async {
+    if !lab.capability.edits.contains("points") { tool = 2 }
+    do {
+      guard case .package(let open, let entry, let limit) = lab.source else { throw LabError("Choose a package.") }
+      let photo = try await Photo.source(item)
+      try await ModelStore.shared.withLease(lab.root) { @MainActor in
+        try await Model.withInspected(open(), maxLoadBytes: limit, admission: lab.admission) { owner in
+          let model = try await owner.preparePromptableSegmentation(entry: entry)
+          var current = try await model.encode(photo.rgb)
+          let stream = AsyncStream<Edit>.makeStream(bufferingPolicy: .bufferingNewest(1))
+          commands = stream.continuation
+          preview = photo.preview
+          busy = false
+          for await command in stream.stream {
+            try Task.checkCancellation()
+            do {
+              current = try await current.edit(points: command.draft.points, box: command.draft.box, refine: command.refine)
+              guard let mask = current.mask else { throw LabError("Missing mask.") }
+              preview = try await Self.overlay(photo.rgb, mask)
+              applied = true
+              draft = PromptDraft()
+            } catch { message = error.localizedDescription }
+            busy = false
+          }
+        }
+      }
+    } catch { message = error.localizedDescription; busy = false }
+  }
+
+  private nonisolated static func overlay(_ rgb: Tensor, _ mask: Tensor) async throws -> CGImage {
+    let scores = try mask.floats()
+    var pixels = [UInt8](rgb.bytes)
+    guard scores.count * 3 == pixels.count else { throw LabError("Mask and source sizes differ.") }
+    for i in scores.indices where scores[i] >= 0.5 {
+      pixels[3 * i] /= 2
+      pixels[3 * i + 1] = UInt8((Int(pixels[3 * i + 1]) + 230) / 2)
+      pixels[3 * i + 2] = UInt8((Int(pixels[3 * i + 2]) + 210) / 2)
+    }
+    return try Photo.image(Tensor(dataType: 2, shape: rgb.shape, bytes: Data(pixels)))
   }
 }

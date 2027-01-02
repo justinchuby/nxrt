@@ -1034,6 +1034,8 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                             }
                             val source = VisionSource.Package(slot::open, item.entry, modelLimit)
                             if (expanded) when (task) {
+                                ai.nxrt.Model.ImageTask.PROMPTABLE_SEGMENTATION ->
+                                    PromptLab(slot.root, source, checkNotNull(item.promptable), lifecycle, idle)
                                 ai.nxrt.Model.ImageTask.CLASSIFICATION ->
                                     PhotoLab(source, lifecycle, idle, openStory) { useModel(slot, it) }
                                 ai.nxrt.Model.ImageTask.FOREGROUND, ai.nxrt.Model.ImageTask.SEMANTIC_SEGMENTATION ->

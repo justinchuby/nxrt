@@ -658,7 +658,7 @@ final class DownloadTests: XCTestCase {
           XCTAssertEqual(result.preview.width, 224)
           XCTAssertTrue(result.subject?.contains("cat") == true || result.subject == "tabby", result.labels)
         }
-      case .semanticSegmentation: XCTFail("Unexpected class map for a binary mask or classifier fixture")
+      case .promptableSegmentation, .semanticSegmentation: XCTFail("Unexpected class map for a binary mask or classifier fixture")
       case .foreground:
         XCTAssertEqual(name, "u2netp")
         let result = try await SegmentPhoto.predict(nil, source: source, admission: host)

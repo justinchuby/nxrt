@@ -75,6 +75,52 @@ final class TensorEditorTests: XCTestCase {
     }
   }
 
+  func testPromptDraft() {
+    var draft = PromptDraft()
+    draft.mark(CGPoint(x: -0.1, y: 0), tool: 0)
+    draft.mark(.zero, tool: 0)
+    draft.mark(CGPoint(x: 1, y: 1), tool: 1)
+    XCTAssertEqual(draft.points.map { $0.include }, [true, false])
+    draft.mark(CGPoint(x: 1, y: 0.75), tool: 2)
+    draft.mark(CGPoint(x: 1, y: 0), tool: 2)
+    XCTAssertNil(draft.box)
+    draft.mark(CGPoint(x: 0.25, y: 0), tool: 2)
+    XCTAssertNil(draft.corner)
+    XCTAssertEqual(draft.role, "points_box")
+    XCTAssertEqual(draft.box?.left, 0.25)
+    XCTAssertEqual(draft.box?.bottom, 0.75)
+  }
+
+  func testPromptEdits() async throws {
+    let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "prompts", withExtension: "json"))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.copyItem(at: source, to: root.appendingPathComponent("inference_metadata.json"))
+    let graph = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "prompts", withExtension: "onnx.textproto"))
+    try FileManager.default.copyItem(at: graph, to: root.appendingPathComponent(graph.lastPathComponent))
+    try await Model.withInspected(root) { owner in
+      let item = try XCTUnwrap(owner.workflowReport.inputInterfaces.first { $0.promptable != nil })
+      XCTAssertEqual(item.imageTask, .promptableSegmentation)
+      let model = try await owner.preparePromptableSegmentation(entry: item.entry)
+      XCTAssertEqual(model.capability.pointCounts["points"], .fixed(1))
+      let rgb = Tensor(dataType: 2, shape: [1, 1, 2, 3], bytes: Data(count: 6))
+      let encoded = try await model.encode(rgb)
+      let box = PromptImage.Box(left: 0, top: 0, right: 1, bottom: 1)
+      let first = try await encoded.edit(box: box)
+      XCTAssertEqual(try first.mask?.floats(), [0.75, 0.75])
+      do {
+        _ = try await encoded.edit(box: box)
+        XCTFail("Accepted stale edit")
+      } catch { XCTAssertTrue(error.localizedDescription.contains("stale")) }
+      let points = [PromptImage.Point(x: 0.25, y: 0.125, include: false)]
+      let second = try await first.edit(points: points, refine: true)
+      XCTAssertEqual(try second.mask?.floats(), [0.5, 0.625])
+      let third = try await second.edit(points: [.init(x: 0.25, y: 0.125, include: true)], refine: true)
+      XCTAssertEqual(try third.mask?.floats(), [0.25, 0.5])
+    }
+  }
+
   func testSemanticSegmentation() async throws {
     let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "categories", withExtension: "json"))
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

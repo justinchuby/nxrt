@@ -76,7 +76,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         }
 
     /** Interfaces accepting source RGB with package-defined geometry. */
-    enum class ImageTask { CLASSIFICATION, FOREGROUND, SEMANTIC_SEGMENTATION }
+    enum class ImageTask { CLASSIFICATION, FOREGROUND, SEMANTIC_SEGMENTATION, PROMPTABLE_SEGMENTATION }
+    data class PromptableCapability(val rgb: Port, val edits: List<String>, val pointCounts: Map<String, Dimension>)
     data class SemanticCapability(val rgb: Port, val classes: Port, val labels: List<String>, val ignoreIndex: Long?)
 
     /** Character rules are descriptive. The runtime validates and encodes text. */
@@ -102,7 +103,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                           val ctc: CTCCapability? = null,
                           val transducer: TransducerCapability? = null, val speech: SpeechCapability? = null,
                           val utterances: UtteranceCapability? = null, val hasClassLabels: Boolean = false,
-                          val semantic: SemanticCapability? = null)
+                          val semantic: SemanticCapability? = null, val promptable: PromptableCapability? = null)
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long,
@@ -214,11 +215,26 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                     List(labels.length()) { labels.getString(it) },
                     if (io.isNull("ignore_index")) null else io.getLong("ignore_index"))
             } else null
+            val promptable = if (contract == "pkg.nxrt.promptable_segmentation" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                val edits = io.getJSONArray("edits")
+                val counts = io.getJSONObject("point_counts")
+                PromptableCapability(port(io.getJSONObject("rgb"), "rgb"), List(edits.length()) { edits.getString(it) },
+                    counts.keys().asSequence().associateWith { key ->
+                        when (val dim = counts.get(key)) {
+                            is Number -> Dimension.Fixed(dim.toLong())
+                            is String -> Dimension.Symbol(dim)
+                            else -> throw org.json.JSONException("Expected point count or symbol for $key")
+                        }
+                    })
+            } else null
             val imageTask = if (version == 1 && status == "needs_preparation") {
                 val io = availability.optJSONObject("io")
                 when {
                     contract == "pkg.nxrt.classification" && io != null &&
                         !io.isNull("canvas") -> ImageTask.CLASSIFICATION
+                    promptable != null -> ImageTask.PROMPTABLE_SEGMENTATION
                     semantic != null -> ImageTask.SEMANTIC_SEGMENTATION
                     contract == "pkg.nxrt.foreground" && io != null &&
                         !io.isNull("geometry") -> ImageTask.FOREGROUND
@@ -268,7 +284,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
                 d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc, transducerView, speechView, utterances,
-                semantic = semantic,
+                semantic = semantic, promptable = promptable,
                 hasClassLabels = contract == "pkg.nxrt.classification" && version == 1 && status == "needs_preparation" &&
                     availability.optJSONObject("io")?.isNull("labels") == false)
         }
@@ -387,6 +403,13 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     fun prepareCTC(entry: String? = null) = CTCModel(prepareTensors(entry = entry, contract = "pkg.nxrt.speech.ctc"))
 
     fun prepareSynthesis(entry: String? = null) = Synthesizer(prepareTensors(entry = entry, contract = "pkg.nxrt.synthesis.characters"))
+
+    fun preparePromptableSegmentation(entry: String? = null): PromptableSegmentationModel {
+        val choice = requireNotNull(descriptors.singleOrNull {
+            it.promptable != null && (entry == null || it.entry == entry)
+        }) { "Select one available promptable segmentation interface." }
+        return PromptableSegmentationModel(prepareTensors(choice.entry, choice.contract), checkNotNull(choice.promptable))
+    }
 
     fun prepareSemanticSegmentation(entry: String? = null): SemanticSegmentationModel {
         val choice = requireNotNull(descriptors.singleOrNull {
@@ -576,6 +599,37 @@ private fun decodeRanking(result: Map<String, Tensor>): Classification {
 
 /** Maps an RGB8 canvas to one aligned plane of foreground probabilities. */
 class AlignedMask internal constructor(val canvas: Tensor, val mask: Tensor)
+
+/** Keep this handle and its images on the inspected model worker. Closing the owner releases all features. */
+class PromptableSegmentationModel internal constructor(private val tensors: TensorModel, val capability: Model.PromptableCapability) {
+    fun encode(rgb: Tensor): PromptImage {
+        val result = tensors.run(mapOf("rgb" to rgb), listOf("revision"))
+        return PromptImage(tensors, result.getValue("revision"), null)
+    }
+}
+
+/** Use the returned image for the next edit. Older revisions become stale. */
+class PromptImage internal constructor(private val tensors: TensorModel, private val revision: Tensor,
+                                       /** Source-aligned float32 [1,H,W] probabilities after an edit. */
+                                       val mask: Tensor?) {
+    data class Point(val x: Float, val y: Float, val include: Boolean)
+    data class Box(val left: Float, val top: Float, val right: Float, val bottom: Float)
+
+    /** Coordinates use the oriented photo edges in [0,1]. Supply the complete prompt. */
+    fun edit(points: List<Point> = emptyList(), box: Box? = null, refine: Boolean = false): PromptImage {
+        val inputs = mutableMapOf((if (refine) "previous" else "revision") to revision)
+        if (points.isNotEmpty()) {
+            val n = points.size.toLong()
+            inputs["points"] = Tensor.floats(longArrayOf(n, 2), FloatArray(points.size * 2) {
+                if (it % 2 == 0) points[it / 2].x else points[it / 2].y
+            })
+            inputs["labels"] = Tensor.longs(longArrayOf(n), LongArray(points.size) { if (points[it].include) 1L else 0L })
+        }
+        if (box != null) inputs["box"] = Tensor.floats(longArrayOf(4), floatArrayOf(box.left, box.top, box.right, box.bottom))
+        val result = tensors.run(inputs, listOf("mask", "revision"))
+        return PromptImage(tensors, result.getValue("revision"), result.getValue("mask"))
+    }
+}
 
 class SemanticSegmentationModel internal constructor(private val tensors: TensorModel, val capability: Model.SemanticCapability) {
     /** Oriented uint8 RGB [1,H,W,3] to int64 class IDs [1,H,W] in the same coordinates. */

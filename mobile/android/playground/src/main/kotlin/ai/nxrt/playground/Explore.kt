@@ -41,7 +41,7 @@ internal enum class Scene(val title: String, val subtitle: String, val tint: Col
 // Pick controls from SDK declarations. Keep the full report for cross-entry references.
 internal fun Scene.presents(item: Model.Descriptor) = when (this) {
     Scene.Photo -> item.imageTask == Model.ImageTask.CLASSIFICATION
-    Scene.Segment -> item.imageTask == Model.ImageTask.FOREGROUND || item.imageTask == Model.ImageTask.SEMANTIC_SEGMENTATION
+    Scene.Segment -> item.imageTask == Model.ImageTask.FOREGROUND || item.imageTask == Model.ImageTask.SEMANTIC_SEGMENTATION || item.imageTask == Model.ImageTask.PROMPTABLE_SEGMENTATION
     Scene.Voice -> item.synthesis != null
     Scene.Decision -> item.entailment != null
     Scene.Art -> item.seededNormal != null
