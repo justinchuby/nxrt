@@ -850,6 +850,40 @@ if let path = ProcessInfo.processInfo.environment["NXRT_TINY_STORIES"] {
   print("NXRT TinyStories passed")
 }
 
+private enum CaptureFailure: Error { case disconnected }
+
+private func checkSourceTermination(_ stream: TensorStreamModel) async throws {
+  // An input sequence may report cancellation by returning nil. That is
+  // different from an active producer reaching end of input.
+  for failure in [false, true] {
+    let packets = AsyncThrowingStream<Tensor, Error>(unfolding: {
+      if failure { throw CaptureFailure.disconnected }
+      withUnsafeCurrentTask { $0?.cancel() }
+      return nil
+    })
+    let (traces, metrics) = AsyncStream<StreamMetrics>.makeStream()
+    do {
+      try await stream.withOutputs(
+        packets, input: "pixels", output: "scores", inputBytes: 16, outputBytes: 16,
+        queueItems: 1, onMetrics: { metrics.yield($0) }
+      ) { events in
+        for try await _ in events { preconditionFailure("Unexpected output after source stop") }
+      }
+      preconditionFailure("Source cancellation was lost at end of input")
+    } catch is CancellationError where !failure {
+    } catch CaptureFailure.disconnected where failure {}
+    try Task.checkCancellation()
+    metrics.finish()
+    var snapshots = 0
+    for await trace in traces {
+      snapshots += 1
+      precondition(trace.cancellationToOutcomeNs != nil && trace.firstPublicationNs == nil)
+    }
+    precondition(snapshots == 1)
+  }
+  print("NXRT source termination passed")
+}
+
 // Cancelling a child waiting for one output must wake the native reader
 // even while its enclosing scope and the packet source are still open.
 func checkReaderCancellation(_ stream: TensorStreamModel) async throws {
@@ -902,6 +936,7 @@ func checkClassifier(_ native: URL) async throws {
   let input = Tensor([-1, 2, 0, 3], shape: [1, 4])
   let inspected = try await Model.inspect(root)
   let stream = try await Model.inspect(root).prepareTensorStream()
+  try await checkSourceTermination(stream)
   try await checkReaderCancellation(stream)
   let expected: [Float] = [0, 2, 0, 3]
   for count in [1, 3] {

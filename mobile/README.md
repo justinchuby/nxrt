@@ -581,8 +581,13 @@ including a collector suspended while processing an output. An input failure
 propagates its original error. After catching a source cancellation, a caller
 whose own job is still active can collect again on the same prepared model.
 
-Ending collection early or returning
-from the Swift closure cancels outstanding work. Swift also cancels the
+In Swift, returning nil from an active input iterator finishes input and
+drains outputs. Returning nil after the producer task cancels itself throws
+`CancellationError` from the scope. A throwing source can propagate its own
+error to the caller while a reader is waiting for output.
+
+Ending collection early or returning from the Swift closure cancels
+outstanding work. Swift also cancels the
 current native run when a task awaiting `StreamEvents.AsyncIterator.next()` is cancelled.
 This includes a child reader with its own timeout while the enclosing task
 remains active. Use one reader and return from the closure after cancellation
