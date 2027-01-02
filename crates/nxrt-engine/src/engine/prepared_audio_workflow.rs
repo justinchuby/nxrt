@@ -1162,6 +1162,9 @@ pub(super) fn build(
                     p.prefill("audio.close", "audio.close.count", true)
                 })?;
                 p.interleave("cancel", "empty.tokens", "empty.codes")?;
+                // Cancel suppresses the final flush. Close the stream here so
+                // a later input step cannot flush the abandoned synthesis tail.
+                p.current.insert("speech_closed".into(), "true".into());
             }
             _ => {
                 let idle = p.idle()?;

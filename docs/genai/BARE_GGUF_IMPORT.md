@@ -525,11 +525,25 @@ codec graphs. Sliding attention and DSP tails are bounded; the vocabulary head
 runs only for text slots. Cancellation discards unfinished PCM and analysis
 tails, and the next turn closes any interrupted conversation wrappers.
 
+For local push-to-talk, open `nxrt_engine::application::voice::VoiceSession`
+on the engine owner thread. Read `format()` before starting capture. Submit
+normalized mono samples at `input_hz` in chunks up to `max_input_samples`.
+Call `commit()` once, then `poll()` whenever the player has capacity. Each
+operation needs a fresh generation control. Queue each packet at `output_hz`,
+including audio on the terminal packet. Empty packets can precede more audio.
+
+After the first `push()`, give the player a `playback()` handle. On interruption,
+call `discard()` immediately, flush the device queue and call `interrupt()` on
+the owner between steps. Check `packet.samples()` just before submission.
+Discarded packets return `None` permanently. Starting a new turn or dropping
+the session also invalidates queued packets. Reopen after a native step fails.
+
 Original Q4_K_M backbone plus Q8_0 projector acceptance exercises a spoken
 arithmetic question yielding `Four.` and PCM, repeated mixed text/audio quotas,
 and text recovery after cancellation. Run the opt-in
 `gguf_realtime_native` and `lfm3_omni_realtime` tests with the original sources;
-the latter requires `LFM3_OMNI_PCM16`, a 16 kHz mono PCM16 spoken question
+the voice application interruption test and the server test require
+`LFM3_OMNI_PCM16`, a 16 kHz mono PCM16 spoken question
 containing "What is two plus two?".
 
 This is incremental streaming support, not a CPU realtime-speed or llama.cpp
