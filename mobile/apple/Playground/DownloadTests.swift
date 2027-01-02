@@ -136,7 +136,7 @@ final class DownloadTests: XCTestCase {
       XCTAssertNil(choice.feedbackBytes(consumedRows: choice.maxRows + 1))
       XCTAssertEqual(choice.budget(requestedOutput: 32).prompt, 64)
       let decoder = try await model.prepareGeneration(choice)
-      func run(cancelAfter count: Int? = nil) async throws -> [TokenEvent] {
+      func run(cancelAfter count: Int? = nil, revoke: Bool = false) async throws -> [TokenEvent] {
         let (metrics, trace) = AsyncStream<StreamMetrics>.makeStream(bufferingPolicy: .bufferingOldest(2))
         let (events, output) = AsyncStream<TokenEvent>.makeStream(bufferingPolicy: .bufferingOldest(33))
         let reader = Task {
@@ -148,6 +148,11 @@ final class DownloadTests: XCTestCase {
             for try await event in stream {
               delivered += 1
               output.yield(event)
+              if revoke && count == nil && delivered == 7 {
+                // Revocation alone must let an admitted stream finish.
+                try host.setLimit(0)
+                XCTAssertEqual(try host.snapshot().active, 1)
+              }
               if delivered == count {
                 try await Task.sleep(for: .seconds(30))
                 XCTFail("Reader was never cancelled")
@@ -163,6 +168,12 @@ final class DownloadTests: XCTestCase {
           if result.count == count {
             // Allow the producer to exhaust its credit. Check the actual stall below.
             try await Task.sleep(for: .milliseconds(500))
+            if revoke {
+              try host.setLimit(0)
+              let during = try host.snapshot()
+              XCTAssertEqual(during.limit, 0)
+              XCTAssertEqual(during.active, 1)
+            }
             reader.cancel()
           }
         }
@@ -192,8 +203,22 @@ final class DownloadTests: XCTestCase {
         return result
       }
       let reference = try await run()
-      for count in [1, 7] {
-        let prefix = try await run(cancelAfter: count)
+      let cases: [(Int?, Bool)] = [(1, false), (7, false), (1, true), (7, true), (nil, true)]
+      for (count, revoke) in cases {
+        let prefix = try await run(cancelAfter: count, revoke: revoke)
+        if revoke {
+          XCTAssertEqual(try host.snapshot().limit, 0)
+          do {
+            try await decoder.withGeneration(.text("Once upon a time"), maxNewTokens: 1) { events in
+              for try await _ in events { XCTFail("Paused host published a token") }
+            }
+            XCTFail("Paused host admitted a new stream")
+          } catch let error as NXRTError {
+            XCTAssertTrue(error.message.contains("admission denied"), error.message)
+          }
+          XCTAssertEqual(try host.snapshot().active, 0)
+          try host.setLimit(1)
+        }
         let retry = try await run()
         for actual in [prefix, retry] {
           for (event, expected) in zip(actual, reference) {

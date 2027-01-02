@@ -1832,8 +1832,9 @@ still completes once, admission drains to zero and no result is published.
 Swift observes cancellation in the SDK. Android checks coroutine cancellation
 after the synchronous call and closes on the same worker before join returns.
 
-These checks inject the grant change directly. They do not simulate physical
-RAM exhaustion, process death, GPU fences or a generative decode loop.
+These Attention checks inject the grant change directly. The generation
+checks below exercise the same limiter with a streaming decoder. Neither
+test simulates physical RAM exhaustion, process death or GPU fences.
 
 For generation, the Engine test
 `cancel_at_prefill_and_decode_boundaries_then_retry` pauses the tiny decoder
@@ -1851,10 +1852,19 @@ and its original extension (`.onnx` or `.json`). Run
 `DriftTests/DownloadTests/testCancelStoryAndRetry` or
 `PlaygroundTest#cancelStoryAndRetry` with `-e catalog true` on Android.
 The reader pauses after one and seven deliveries on separate runs. Each
-run must report a blocked producer, a single queued event, at most 4096
-queued bytes and one final metrics snapshot. After cancellation the test
-checks the dedicated limiter and reuses the same prepared program. Each
-retry must match all 32 reference events, excluding elapsed time.
+pause must produce a blocked writer, a single queued event, at most 4096
+queued bytes and one final metrics snapshot. At each boundary, exercise
+both ordinary cancellation and cancellation after setting the dedicated
+limiter to zero. The latter must observe one active stream under the zero
+limit. A separate run revokes admission at event seven without cancelling
+and must still finish all 32 events.
+
+After either cancellation or completion, the active count must return to
+zero. While paused, a new generation on the same prepared program must fail
+with an admission error before publishing a token. Restore the limit to one
+and compare all 32 retry events to the reference, excluding elapsed time.
+This models temporary suspension. A memory warning retires the Playground
+grant permanently and requires a fresh owner.
 The Rust test `terminal_delivery_releases_admission_before_retry` holds
 cleanup open to check the ordering independently of device speed.
 
