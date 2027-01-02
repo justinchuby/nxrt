@@ -275,6 +275,63 @@ and counters. The connected graphs took 12.741 ms with no refresh
 (1,618 nodes) and 13.031 ms with a refresh (1,646 nodes), each over 24
 warm calls. These times include proposals and verification together.
 
+## Where the greedy MTP time goes
+
+Repeat the M5 Ultra greedy comparison with the same 0a5c98c58 CLI,
+the 3c17a6cd3 Drift plugin and the existing native Metal backend.
+Use the [reproduction script](#reproduce-the-comparison) with only the
+greedy MTP cases and `NXRT_DRIFT_METAL_TIMING=1`. Override
+`NXRT_DEVICE_TOKEN_LOOP` per row, keeping the draft cap independent.
+Use a separate process and log for each row. A loop depth of two
+permits connecting two proposals only when the negotiated width fits.
+
+[Individual measurements](qwen4-mtp-timing.csv) contain 12 warm
+Function samples per process. For each SAMPLE record, count Metal
+graph invocations since the latest prefill (1,664 nodes in this
+build), including prefill. Sum `gpu_ms` across command buffers using
+the graph summaries once per invocation. Subtract this sum from
+the full request duration to obtain the residual. It includes gaps
+between submissions, publication, tracing and time outside the graph.
+It cannot identify CPU time alone. Medians are taken independently.
+
+| Cap | Loop | Graph runs | GPU after prefill ms | Residual ms | Total ms | tok/s |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 2 | 42 | 492.94 | 66.94 | 601.62 | 172.01 |
+| 3 | 0 | 120 | 455.14 | 91.12 | 587.68 | 176.45 |
+| 3 | 2 | 118 | 456.59 | 91.19 | 588.51 | 176.20 |
+| 3 | 2 repeat | 118 | 455.97 | 91.58 | 589.58 | 175.87 |
+| 3 | 3 | 34 | 464.99 | 59.58 | 565.90 | 183.86 |
+
+Connecting the full three-proposal graph cut roughly 32 ms of
+residual time compared with both loop-two runs, while adding 8–9 ms
+of recorded GPU work. All cap-three runs accepted 64 of 86 proposals
+in 30 verification steps and matched IDs and publication boundaries.
+Turning off timing for cap three, loop three gave 184.31 tok/s,
+49.14 ms to first publication and 564.75 ms overall. The 95 tokens
+after first publication must fit in 475 ms to reach 200 tok/s, or
+380 ms for 250 tok/s. The current traced interval is 516.69 ms.
+The GPU work after prefill alone is already above the 250 tok/s
+budget. Reducing host overhead alone cannot close that gap.
+
+Repeat the six-token [standalone timing check](#separate-gpu-timing-check)
+with the same plugin. Single-token BF16 draft calls (83 nodes, 96
+warm calls) measured 1.342 ms median, 1.379 ms p95 and 1.426 ms
+maximum. Three-row verification (1,283 nodes, 48 warm calls)
+measured 9.427, 9.531 and 9.629 ms respectively. Both met their GPU
+targets in this short trace. The first history refresh (94 nodes)
+after prefill took 3.667 ms median in the run boundary, including
+1.640 ms on GPU. Setting `NXRT_DRIFT_METAL_INTER_RUN_YIELD_MS=0`
+for diagnosis removes the compositor cooldown after heavy prefill.
+The same refresh then measured 1.951 ms at the run boundary and
+1.640 ms on GPU. Keep the default for reported throughput.
+
+Three ordinary greedy experiments did not beat both controls
+(155.12 and 155.77 tok/s). Eight subgroups sharing router selection
+gave 155.44 and 155.12. Placing half projections before Q8 in the
+paired grid gave 154.69. Loading mixture coefficients before the
+expert reduction gave 155.15 and a three-row GPU median of 9.465 ms.
+All matched token IDs. Production kernels remain unchanged.
+
 ## Reproduce the comparison
 
 Build in a checkout of the revision above. Set `MODEL`, `MTP` and
