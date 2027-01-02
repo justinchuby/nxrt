@@ -169,6 +169,10 @@ separately. The store does not validate model contents or evict automatically.
 
 ## Optional Hub files
 
+Maven resolves the coroutine runtime for Hub variants transitively. When
+using raw Hub AARs, add `org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2`
+to the application dependencies.
+
 Public access is anonymous by default. For a private or gated repository,
 supply [an account-scoped HubAccess](../README.md#authenticated-hub-access)
 when resolving a file or browsing a snapshot.
@@ -203,8 +207,9 @@ computes the destination. Use `open` to check integrity.
 
 Build a `HubSelection` before transfer. It checks one repository and commit,
 distinct paths, up to 64 files and a total byte budget. The first pin is the
-entrypoint. Stage each file from `selection.files` in a private directory,
-save the descriptor alongside the files and publish the directory atomically.
+entrypoint. Use [HubInstaller and leased offline access](../README.md#install-and-reopen-a-pinned-selection)
+for resumable transfers and atomic publication. The example below shows
+the underlying descriptor API for custom storage.
 Keep the descriptor in trusted app storage. Offline open checks every file
 against its pin and returns paths in selection order.
 

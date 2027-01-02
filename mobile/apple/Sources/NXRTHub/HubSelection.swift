@@ -1,4 +1,5 @@
 import Foundation
+import NXRTModelSource
 
 /// Ordered pins for one repository snapshot. The first file is the entrypoint.
 /// Persist descriptor in the private installation before atomic publication.
@@ -46,5 +47,34 @@ public struct HubSelection: Sendable {
   /// Recheck every digest offline before exposing any of the selected paths.
   public func open(in directory: URL) throws -> [URL] {
     try files.map { try $0.open(in: directory) }
+  }
+}
+
+extension HubSelection {
+  static func read(_ descriptor: URL, maxBytes: UInt64) throws -> HubSelection {
+    let flags = try descriptor.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+    guard flags.isRegularFile == true, flags.isSymbolicLink == false,
+          (flags.fileSize ?? Int.max) <= descriptorLimit else {
+      throw HubError("Invalid Hub selection. Reinstall this model.")
+    }
+    return try HubSelection(descriptor: Data(contentsOf: descriptor), maxBytes: maxBytes)
+  }
+
+  /// Read the saved declaration without network access. Local imports have no Hub record.
+  public static func installed(in root: URL, maxBytes: UInt64) throws -> HubSelection? {
+    let descriptor = root.appendingPathComponent("hub.json")
+    guard FileManager.default.fileExists(atPath: descriptor.path) else { return nil }
+    return try read(descriptor, maxBytes: maxBytes)
+  }
+
+  /// Verify every file under a store lease. Close readers before returning.
+  public static func withInstalled<T: Sendable>(in root: URL, maxBytes: UInt64,
+      _ operation: @isolated(any) @Sendable ([URL]) async throws -> T) async throws -> T {
+    try await ModelStore.shared.withLease(root) {
+      guard let selection = try installed(in: root, maxBytes: maxBytes) else {
+        throw HubError("Missing Hub selection. Choose a Hub installation.")
+      }
+      return try await operation(selection.open(in: root))
+    }
   }
 }

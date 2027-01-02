@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.HubInstaller
 import android.os.Build
 import ai.nxrt.HubArtifact
 import ai.nxrt.Tensor
@@ -53,7 +54,7 @@ class PlaygroundTest {
     private fun checkCatalogCaptions() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         fun pins(name: String) = ai.nxrt.HubSelection.restore(
-            context.assets.open(name).bufferedReader().use { it.readText() }, Downloads.ceiling)
+            context.assets.open(name).bufferedReader().use { it.readText() }, HubInstaller.ceiling)
         val samples = File(context.cacheDir, "nxrt-caption-samples")
         pins("starling.json").files.drop(4).forEach { it.open(samples) }
         var lines = ""
@@ -1332,7 +1333,7 @@ class PlaygroundTest {
     @Test fun resumePackageAfterRecreation() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val directory = context.noBackupFilesDir
-        val downloads = Downloads(directory)
+        val downloads = HubInstaller(directory)
         assumeTrue(downloads.list().isEmpty() && directory.listFiles()?.none { it.name.startsWith("ModelLab") } == true)
         val payload = context.assets.open("external.nxrtpackage").use { it.readBytes() }
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }

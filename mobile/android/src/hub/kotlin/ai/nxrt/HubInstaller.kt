@@ -1,10 +1,5 @@
-package ai.nxrt.playground
+package ai.nxrt
 
-import ai.nxrt.ModelStore
-import ai.nxrt.ModelSource
-import ai.nxrt.HubArtifact
-import ai.nxrt.HubSelection
-import ai.nxrt.StagingPolicy
 import android.os.StatFs
 import java.io.File
 import java.nio.file.Files
@@ -21,15 +16,15 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import org.json.JSONArray
 
 /** One private staging directory per pinned URL. Only the final rename publishes a model. */
-internal class Downloads(private val directory: File, private val source: (HubArtifact) -> ModelSource = { it }) {
+class HubInstaller(private val directory: File, private val source: (HubArtifact) -> ModelSource = { it }) {
     private class Install(val descriptor: String, val worker: Deferred<File>, val bytes: MutableStateFlow<Long>) {
         var subscribers = 0
     }
 
     companion object {
+        const val limit = 64L * 1024 * 1024
         const val ceiling = 4096L * 1024 * 1024
         const val graphCeiling = 2048L * 1024 * 1024
 
@@ -63,17 +58,13 @@ internal class Downloads(private val directory: File, private val source: (HubAr
     }
 
     private fun read(root: File): HubSelection {
-        val file = File(root, record)
-        check(!Files.isSymbolicLink(file.toPath()) && file.isFile && file.length() in 1..131072L)
-        val json = JSONArray(file.readText())
-        check(json.length() in 1..64)
-        val files = List(json.length()) { HubArtifact(json.getString(it), ceiling) }
-        checkBudget(files, ceiling)
-        check(stage(files.first()) == root)
-        return HubSelection(files.first(), files.drop(1), ceiling)
+        val selection = HubSelection.read(File(root, record), ceiling)
+        check(stage(selection.files.first()) == root) { "Download journal does not match its directory." }
+        return selection
     }
 
-    fun list() = checkNotNull(directory.listFiles()) { "Cannot list unfinished downloads." }
+    /** List incomplete transfers on an I/O worker. Invalid journals may only be discarded. */
+    fun list() = checkNotNull(if (directory.exists()) directory.listFiles() else emptyArray<File>()) { "Cannot list unfinished downloads." }
         .filter { names.matches(it.name) && it.isDirectory && !Files.isSymbolicLink(it.toPath()) }
         .sortedBy { it.name }
         .map { Item(it, runCatching { read(it) }.getOrNull()) }
@@ -85,11 +76,18 @@ internal class Downloads(private val directory: File, private val source: (HubAr
         }
     }
 
-    suspend fun install(pin: HubArtifact, companions: List<HubArtifact>, budget: Long = limit, progress: (Long, Long) -> Unit): File {
-        val files = listOf(pin) + companions
+    /** Return the committed store root. The last caller cancelling pauses the transfer. */
+    suspend fun install(pin: HubArtifact, companions: List<HubArtifact> = emptyList(), budget: Long = limit,
+                        progress: (Long, Long) -> Unit = { _, _ -> }): File {
+        return install(HubSelection(pin, companions, budget), budget, progress)
+    }
+
+    /** Recheck the current budget when resuming a saved plan. */
+    suspend fun install(selection: HubSelection, budget: Long = limit, progress: (Long, Long) -> Unit = { _, _ -> }): File {
+        val files = selection.files
         checkBudget(files, budget)
-        val selection = HubSelection(pin, companions, budget)
-        val root = stage(pin)
+        val root = stage(files.first())
+        Files.createDirectories(directory.toPath())
         val key = root.canonicalFile
         val caller = currentCoroutineContext()
         val job = synchronized(jobs) {
@@ -100,7 +98,7 @@ internal class Downloads(private val directory: File, private val source: (HubAr
                 }
                 existing
             } else {
-                prepare(files, root)
+                prepare(selection, root)
                 caller.ensureActive()
                 val bytes = MutableStateFlow(0L)
                 val worker = scope.async(start = CoroutineStart.LAZY) {
@@ -139,17 +137,16 @@ internal class Downloads(private val directory: File, private val source: (HubAr
         }
     }
 
-    private fun prepare(files: List<HubArtifact>, root: File) {
-        val descriptors = files.map { it.descriptor }
+    private fun prepare(selection: HubSelection, root: File) {
         if (root.exists()) {
             check(!Files.isSymbolicLink(root.toPath()) &&
-                runCatching { read(root).files.map { it.descriptor } }.getOrNull() == descriptors) {
+                runCatching { read(root).descriptor }.getOrNull() == selection.descriptor) {
                 "Different or unreadable download plan. Resume or discard the saved download first."
             }
         } else {
             Files.createDirectory(root.toPath())
             val temp = File(root, "plan.tmp")
-            temp.writeText(JSONArray(descriptors).toString())
+            temp.writeText(selection.descriptor)
             Files.move(temp.toPath(), File(root, record).toPath(), ATOMIC_MOVE)
         }
     }
@@ -157,14 +154,30 @@ internal class Downloads(private val directory: File, private val source: (HubAr
     private suspend fun transfer(selection: HubSelection, root: File, dest: File, bytes: MutableStateFlow<Long>): File {
         val files = selection.files
         val task = currentCoroutineContext()
+        val payloads = files.map { it.file(root).name }.toSet()
         var completed = 0L
         for (artifact in files) {
             task.ensureActive()
             if (runCatching { artifact.open(root) }.isFailure) {
                 val free = runCatching { StatFs(root.path).availableBytes }.getOrNull()
-                source(artifact).stage(root, StagingPolicy(artifact.bytes, free), progress = { received, _ ->
-                    bytes.value = completed + received
+                val staged = source(artifact).stage(root, StagingPolicy(artifact.bytes, free), progress = { received, _ ->
+                    bytes.value = completed + received.coerceIn(0, artifact.bytes)
                 }) { task.ensureActive() }
+                check(staged.absoluteFile.parentFile?.canonicalFile == root.canonicalFile &&
+                    Files.isRegularFile(staged.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    "The source must return a regular file inside the staging directory."
+                }
+                if (staged.name != artifact.file(root).name) {
+                    check(staged.name !in payloads && staged.name != record && staged.name != "hub.json") {
+                        "The source returned a reserved path. Stage a distinct file for each pin."
+                    }
+                    try {
+                        task.ensureActive()
+                        artifact.install(staged, root)
+                    } finally {
+                        Files.deleteIfExists(staged.toPath())
+                    }
+                }
             }
             completed += artifact.bytes
             bytes.value = completed
@@ -182,7 +195,12 @@ internal class Downloads(private val directory: File, private val source: (HubAr
                 paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
             }
         }
-        File(root, "hub.json").writeText(selection.descriptor)
+        check(checkNotNull(root.list()).all { it in payloads || it == record || it == "hub.json" }) {
+            "Unexpected staging files. Discard the download and retry."
+        }
+        val descriptor = File(root, "hub.json").toPath()
+        Files.deleteIfExists(descriptor)
+        Files.write(descriptor, selection.descriptor.toByteArray(), java.nio.file.StandardOpenOption.CREATE_NEW)
         task.ensureActive()
         Files.move(root.toPath(), dest.toPath(), ATOMIC_MOVE)
         File(dest, record).delete()

@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.HubInstaller
 import ai.nxrt.HubArtifact
 import ai.nxrt.ModelSource
 import ai.nxrt.StagingPolicy
@@ -20,7 +21,7 @@ class RecoveryTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = context.noBackupFilesDir
         check(root.listFiles()!!.none { it.name.startsWith("ModelLab") })
-        val downloads = Downloads(root)
+        val downloads = HubInstaller(root)
         val pin = HubArtifact(context.assets.open("nemo.json").bufferedReader().use { it.readText() }, limit)
         if (phase == "interrupt") {
             check(downloads.list().isEmpty())
@@ -39,7 +40,7 @@ class RecoveryTest {
         var restarted = false
         // The UI relay starts at zero and coalesces updates. Observe the
         // real transfer before the relay so a 200 restart cannot be lost.
-        val monitored = Downloads(root) { artifact ->
+        val monitored = HubInstaller(root) { artifact ->
             object : ModelSource by artifact {
                 override fun stage(directory: File, policy: StagingPolicy, progress: (Long, Long?) -> Unit,
                                    checkCancelled: () -> Unit): File =

@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.HubInstaller
 import ai.nxrt.ModelStore
 import ai.nxrt.PackagePreview
 import ai.nxrt.Model.GenerationChoice
@@ -85,7 +86,7 @@ private val mediaGraphs = mapOf(
 private const val generationExample = "chat.nxrtpackage"
 private const val packagedExample = "external.nxrtpackage"
 // Installation checks the current budget separately from metadata resolution.
-private fun selectionLimit(name: String) = if (name.endsWith(".nxrtpackage", true)) Long.MAX_VALUE / 2 else Downloads.graphCeiling
+private fun selectionLimit(name: String) = if (name.endsWith(".nxrtpackage", true)) Long.MAX_VALUE / 2 else HubInstaller.graphCeiling
 
 private fun supported(name: String) = name.endsWith(".onnx", true) || name.endsWith(".nxrtpackage", true)
 private fun localFile(root: File) = (mediaGraphs.keys + listOf(example, packagedExample, generationExample, "generation.nxrtpackage", "local.nxrtpackage"))
@@ -94,16 +95,9 @@ private fun localFile(root: File) = (mediaGraphs.keys + listOf(example, packaged
 private data class Entry(val root: File, val label: String = "", val source: String? = null, val assembled: Boolean = false, val packaged: Boolean = false) {
     fun storedPlan(): HubArtifact? = selection()?.files?.first()
 
-    private fun selection(): HubSelection? {
-        val pin = File(root, "hub.json")
-        if (!Files.exists(pin.toPath(), java.nio.file.LinkOption.NOFOLLOW_LINKS)) return null
-        check(!Files.isSymbolicLink(pin.toPath()) && pin.isFile && pin.length() in 1..HubSelection.descriptorLimit.toLong()) {
-            "Invalid Hub selection. Reinstall this model."
-        }
-        return HubSelection.restore(pin.readText(), Downloads.ceiling)
-    }
+    private fun selection(): HubSelection? = HubSelection.installed(root, HubInstaller.ceiling)
 
-    fun open(): File = if (assembled) HubGroup.open(File(root, groupRecord).readText(), root, Downloads.ceiling)
+    fun open(): File = if (assembled) HubGroup.open(File(root, groupRecord).readText(), root, HubInstaller.ceiling)
         else selection()?.open(root)?.first() ?: localFile(root)
 
     fun delete() {
@@ -114,7 +108,7 @@ private data class Entry(val root: File, val label: String = "", val source: Str
 /** Only committed directories appear in the library. ModelLab is the original single install. */
 private class Library(private val context: Context) {
     private val directory = context.noBackupFilesDir
-    val downloads = Downloads(directory)
+    val downloads = HubInstaller(directory)
 
     // Serialize descriptor reads and pending group recovery with deletion.
     fun entries(): List<Entry> = synchronized(ModelStore) {
@@ -130,7 +124,7 @@ private class Library(private val context: Context) {
                 val saved = File(root, groupRecord)
                 val pending = File(root, "pending.json")
                 if (!saved.exists() && pending.isFile &&
-                    runCatching { HubGroup.open(pending.readText(), root, Downloads.ceiling) }.isSuccess) {
+                    runCatching { HubGroup.open(pending.readText(), root, HubInstaller.ceiling) }.isSuccess) {
                     Files.move(pending.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE)
                 }
                 Entry(root, "$name · ${payload.length()} bytes · ${root.name.takeLast(6)}", plan?.url?.toString(), saved.isFile,
@@ -153,7 +147,7 @@ private class Library(private val context: Context) {
         check(!saved.exists()) { "Weights already installed. Reopen the library." }
         val pending = File(root, "pending.json")
         val restored = pending.isFile && pending.readText() == group.descriptor &&
-            runCatching { HubGroup.open(group.descriptor, root, Downloads.ceiling) }.isSuccess
+            runCatching { HubGroup.open(group.descriptor, root, HubInstaller.ceiling) }.isSuccess
         if (!restored) {
             pending.writeText(group.descriptor)
             val missing = group.files.distinctBy { it.file(root) }.filter {
@@ -220,7 +214,7 @@ private class Library(private val context: Context) {
                 }
             }
             val name = bundled ?: if (source.filename.endsWith(".nxrtpackage", true)) "local.nxrtpackage" else "local.onnx"
-            val cap = minOf(budget, selectionLimit(name), Downloads.ceiling)
+            val cap = minOf(budget, selectionLimit(name), HubInstaller.ceiling)
             val file = source.stage(stage, StagingPolicy(cap, availableBytes())) { task.ensureActive() }
             Files.move(file.toPath(), File(stage, name).toPath())
             File(stage, "title").writeText(source.filename.take(128))
@@ -493,11 +487,11 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
     val context = activity.applicationContext
     val nano = remember {
         val descriptor = context.assets.open("cohere.json").bufferedReader().use { it.readText() }
-        HubSelection.restore(descriptor, Downloads.ceiling)
+        HubSelection.restore(descriptor, HubInstaller.ceiling)
     }
     val starling = remember {
         val descriptor = context.assets.open("starling.json").bufferedReader().use { it.readText() }
-        HubSelection.restore(descriptor, Downloads.ceiling)
+        HubSelection.restore(descriptor, HubInstaller.ceiling)
     }
     val voice = remember { Synthesis(context) }
     val decision = remember { Decision(context) }
@@ -542,7 +536,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
     var revision by remember { mutableStateOf("main") }
     var filename by remember { mutableStateOf("mnist-12.onnx") }
     var modelLimit by remember { mutableStateOf(limit) }
-    val graphLimit = minOf(modelLimit, Downloads.graphCeiling)
+    val graphLimit = minOf(modelLimit, HubInstaller.graphCeiling)
     var policy by remember { mutableStateOf(devicePolicies.first()) }
     var budget by remember { mutableStateOf<ModelStore.Budget?>(null) }
     var diskBytes by remember { mutableStateOf<Long?>(null) }
@@ -557,7 +551,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
         diskBytes = available
     }
     var plan by remember { mutableStateOf<HubArtifact?>(null) }
-    var pending by remember { mutableStateOf<List<Downloads.Item>>(emptyList()) }
+    var pending by remember { mutableStateOf<List<HubInstaller.Item>>(emptyList()) }
     var entries by remember { mutableStateOf<List<Entry>?>(null) }
     var media by remember { mutableStateOf<MediaFeed?>(null) }
     var selectedEntry by remember { mutableStateOf<Entry?>(null) }
@@ -865,14 +859,15 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
         if (unfinished.isNotEmpty()) Text("Unfinished downloads", style = MaterialTheme.typography.titleMedium)
         for (item in unfinished) {
             val pin = item.files.firstOrNull()
-            if (pin != null && item.selection != null) {
+            val selection = item.selection
+            if (pin != null && selection != null) {
                 Text(pin.url.toString(), style = MaterialTheme.typography.bodySmall)
-                val estimate = HubStorageEstimate(item.selection, modelLimit, diskBytes, budget)
+                val estimate = HubStorageEstimate(selection, modelLimit, diskBytes, budget)
                 Text("${item.files.size} files · ${estimate.explanation}")
                 Text("Resume rechecks cached bytes before transferring each file.", style = MaterialTheme.typography.bodySmall)
                 Button({
                     start { refresh(library.install(pin, null, companions = item.files.drop(1), budget = modelLimit)) }
-                }, enabled = idle && item.selection.bytes <= modelLimit) { Text("Resume download") }
+                }, enabled = idle && selection.bytes <= modelLimit) { Text("Resume download") }
             } else {
                 Text("Unreadable download plan")
             }
@@ -1253,7 +1248,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 } else if (selected.bytes <= modelLimit) {
                     Button({ start { refresh(library.install(selected, null, budget = modelLimit)) } }, enabled = idle) { Text("Install model") }
                 } else {
-                    Text(if (selected.bytes <= Downloads.ceiling) "Raise the model limit to install this file."
+                    Text(if (selected.bytes <= HubInstaller.ceiling) "Raise the model limit to install this file."
                         else "Preview only. Installation supports up to 4 GiB.")
                 }
                 TextButton({ plan = null }, enabled = idle) { Text("Change file") }

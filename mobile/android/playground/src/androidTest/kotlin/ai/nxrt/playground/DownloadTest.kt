@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.HubInstaller
 import ai.nxrt.Session
 import ai.nxrt.Tensor
 import ai.nxrt.HubArtifact
@@ -70,7 +71,7 @@ class DownloadTest {
             val pin = HubArtifact(
                 """{"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"large.onnx","bytes":$size,"sha256":"$digest"}""",
                 size)
-            val downloads = Downloads(directory)
+            val downloads = HubInstaller(directory)
             launch {
                 cancel()
                 downloads.install(pin, emptyList(), size) { _, _ -> }
@@ -126,23 +127,23 @@ class DownloadTest {
             ModelStore.setLimit(directory, 3)
             val active = CompletableDeferred<Unit>()
             val only = async {
-                Downloads(directory) { source }.install(pin, emptyList()) { n, _ -> if (n == 1L) active.complete(Unit) }
+                HubInstaller(directory) { source }.install(pin, emptyList()) { n, _ -> if (n == 1L) active.complete(Unit) }
             }
             withTimeout(5000) { active.await() }
             only.cancelAndJoin()
             withTimeout(5000) {
                 while (ModelStore.budget(directory).charged != 0L) kotlinx.coroutines.delay(5)
             }
-            check(Downloads(directory).list().single().files.single().descriptor == pin.descriptor)
+            check(HubInstaller(directory).list().single().files.single().descriptor == pin.descriptor)
             val started = CompletableDeferred<Unit>()
             val joined = CompletableDeferred<Unit>()
             val first = async {
-                Downloads(directory) { source }.install(pin, emptyList()) { n, _ -> if (n == 1L) started.complete(Unit) }
+                HubInstaller(directory) { source }.install(pin, emptyList()) { n, _ -> if (n == 1L) started.complete(Unit) }
             }
             withTimeout(5000) { started.await() }
-            val store = Downloads(directory) { source }
+            val store = HubInstaller(directory) { source }
             val second = async {
-                store.install(pin, emptyList()) { n, _ -> if (n == 1L) joined.complete(Unit) }
+                store.install(HubSelection(pin, maxBytes = 3)) { n, _ -> if (n == 1L) joined.complete(Unit) }
             }
             withTimeout(5000) { joined.await() }
             val denied = runCatching { store.install(pin, emptyList(), 2) { _, _ -> } }
@@ -154,7 +155,11 @@ class DownloadTest {
             release.countDown()
             val root = second.await()
             check(calls.get() == 2 && ModelStore.roots(directory).single() == root)
-            check(pin.open(root).readText() == "abc")
+            val data = HubSelection.withInstalled(root, 3) { paths ->
+                ModelStore.remove(root)
+                paths.single().readText()
+            }
+            check(data == "abc" && !root.exists())
         } finally {
             release.countDown()
             directory.deleteRecursively()
@@ -201,6 +206,34 @@ class DownloadTest {
         check(changed.last().restriction == HubStorageCandidate.Restriction.FormatLimit)
     }
 
+    @Test fun offlineHubWorkflow() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val directory = Files.createTempDirectory(context.cacheDir.toPath(), "offline").toFile()
+        try {
+            val bytes = context.assets.open("chat.nxrtpackage").use { it.readBytes() }
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+            val pin = HubArtifact(
+                """{"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"chat.nxrtpackage",
+                   "bytes":${bytes.size},"sha256":"$digest"}""", limit)
+            val installer = HubInstaller(directory) { LocalFileSource("chat.nxrtpackage") { bytes.inputStream() } }
+            installer.install(pin)
+            val root = ModelStore.roots(directory).single()
+            val ids = HubSelection.withInstalled(root, limit) { files ->
+                ai.nxrt.Model.withInspected(files.single().absolutePath, limit) { model ->
+                    val choice = model.generationChoices.single()
+                    val program = model.prepareTensors(entry = choice.program)
+                    ModelStore.remove(root)
+                    val result = mutableListOf<Long>()
+                    program.tokens("user hello assistant", choice.name, 3, 2).collect { result += it.token }
+                    result
+                }
+            }
+            check(ids == listOf(4L, 5L) && !root.exists())
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun failedUpdatePreservesInstalledRevision() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val directory = Files.createTempDirectory(context.cacheDir.toPath(), "revision").toFile()
@@ -217,7 +250,7 @@ class DownloadTest {
             val old = pin("a", "model.nxrtpackage", bytes)
             val next = pin("b", "model.nxrtpackage", bytes)
             val config = pin("b", "config.json", sidecar)
-            fun store(interrupt: Boolean = false, corrupt: Boolean = false) = Downloads(directory) { artifact ->
+            fun store(interrupt: Boolean = false, corrupt: Boolean = false) = HubInstaller(directory) { artifact ->
                 object : ModelSource by artifact {
                     override fun stage(directory: File, policy: StagingPolicy, progress: (Long, Long?) -> Unit,
                                        checkCancelled: () -> Unit): File {
@@ -240,7 +273,7 @@ class DownloadTest {
                     check(session.run(mapOf("X" to input), listOf("Y")).getValue("Y").toFloatArray().single() == 5f)
                 }
             }
-            suspend fun update(source: Downloads) = source.install(next, listOf(config)) { _, _ -> }
+            suspend fun update(source: HubInstaller) = source.install(next, listOf(config)) { _, _ -> }
             ModelStore.setLimit(directory, old.bytes)
             check(runCatching { update(store()) }.exceptionOrNull()?.message?.contains("quota") == true)
             verifyOld()
@@ -282,10 +315,10 @@ class DownloadTest {
             }
             launch {
                 cancel()
-                Downloads(directory).install(model, listOf(tokenizer)) { _, _ -> }
+                HubInstaller(directory).install(model, listOf(tokenizer)) { _, _ -> }
                 error("Cancelled install was published")
             }.join()
-            val store = Downloads(directory)
+            val store = HubInstaller(directory)
             val item = store.list().single()
             check(item.files.map { it.url.toString() } == listOf(model, tokenizer).map { it.url.toString() })
             val conflict = runCatching { store.install(model, emptyList()) { _, _ -> } }.exceptionOrNull()
@@ -295,6 +328,11 @@ class DownloadTest {
             check(cache.mkdir())
             File(cache, "stale.part").writeText("partial")
             File(cache, tokenizer.file(cache).name + ".2.part").writeText("{}")
+            val stray = File(item.root, "unverified")
+            stray.writeText("x")
+            val failure = runCatching { store.install(model, listOf(tokenizer)) }.exceptionOrNull()
+            check(failure?.message.orEmpty().contains("Unexpected staging files"))
+            check(stray.delete())
             val result = store.install(item.files.first(), item.files.drop(1)) { _, _ -> }
             check(model.open(result).readText() == "abc" && tokenizer.open(result).readText() == "{}")
             val manifest = File(result, "hub.json").readText()

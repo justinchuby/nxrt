@@ -3,6 +3,8 @@ package ai.nxrt
 import android.util.JsonReader
 import android.util.JsonToken
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -38,6 +40,26 @@ class HubSelection(entrypoint: HubArtifact, companions: List<HubArtifact> = empt
 
     companion object {
         const val descriptorLimit = 4 * 1024 * 1024
+
+        internal fun read(file: File, maxBytes: Long): HubSelection {
+            check(Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) && file.length() in 1..descriptorLimit.toLong()) {
+                "Invalid Hub selection. Reinstall this model."
+            }
+            return restore(file.readText(), maxBytes)
+        }
+
+        /** Read the local declaration without fetching. Local imports have no Hub record. */
+        fun installed(root: File, maxBytes: Long): HubSelection? {
+            val file = File(root, "hub.json")
+            return if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) null else read(file, maxBytes)
+        }
+
+        /** On an I/O worker, verify all files under a lease. Close readers before returning. */
+        suspend fun <T> withInstalled(root: File, maxBytes: Long, block: suspend (List<File>) -> T): T =
+            ModelStore.withLease(root) {
+                val selection = checkNotNull(installed(root, maxBytes)) { "Missing Hub selection. Choose a Hub installation." }
+                block(selection.open(root))
+            }
 
         fun restore(descriptor: String, maxBytes: Long): HubSelection {
             require(descriptor.length <= descriptorLimit && descriptor.encodeToByteArray().size <= descriptorLimit) {

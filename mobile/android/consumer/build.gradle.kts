@@ -75,4 +75,5 @@ dependencies {
     add("textImplementation", "ai.nxrt:nxrt-text:$version")
     add("hubTextImplementation", "ai.nxrt:nxrt-hub-text:$version")
     add("hubImplementation", "ai.nxrt:nxrt-hub:$version")
+    add("hubImplementation", "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
 }

@@ -25,7 +25,7 @@ private struct Entry: Identifiable, Sendable {
   func open() async throws -> URL {
     if assembled {
       return try HubGroup.open(descriptor: Data(contentsOf: id.appendingPathComponent(Library.groupRecord)),
-                               in: id, maxBytes: Downloads.ceiling)
+                               in: id, maxBytes: HubInstaller.ceiling)
     }
     if let plan = try Library.selection(in: id) { return try plan.open(in: id)[0] }
     return Library.localFile(in: id)
@@ -37,7 +37,6 @@ private struct Entry: Identifiable, Sendable {
 private enum Library {
   static let directory = URL.applicationSupportDirectory
   static let prefix = "ModelLab-"
-  static let pin = "hub.json"
   static let example = "relu.onnx.textproto"
   static let mediaGraphs = [
     (name: "mobilenet_input.onnx.textproto", title: "Add RGB preprocessing"),
@@ -79,7 +78,7 @@ private enum Library {
         let saved = root.appendingPathComponent(groupRecord)
         let pending = root.appendingPathComponent("pending.json")
         if !fm.fileExists(atPath: saved.path), let data = try? Data(contentsOf: pending),
-           (try? HubGroup.open(descriptor: data, in: root, maxBytes: Downloads.ceiling)) != nil {
+           (try? HubGroup.open(descriptor: data, in: root, maxBytes: HubInstaller.ceiling)) != nil {
           try fm.moveItem(at: pending, to: saved)
         }
         entries.append(Entry(id: root, label: "\(title) · \(size) bytes · \(suffix)", source: plan?.url,
@@ -111,7 +110,7 @@ private enum Library {
     }
     let pending = root.appendingPathComponent("pending.json")
     if (try? Data(contentsOf: pending)) == group.descriptor,
-       (try? HubGroup.open(descriptor: group.descriptor, in: root, maxBytes: Downloads.ceiling)) != nil {
+       (try? HubGroup.open(descriptor: group.descriptor, in: root, maxBytes: HubInstaller.ceiling)) != nil {
       try FileManager.default.moveItem(at: pending, to: saved)
       return
     }
@@ -148,14 +147,14 @@ private enum Library {
 
   // Resolution authorizes metadata only. Installation checks the current budget.
   static func selectionLimit(_ name: String) -> UInt64 {
-    name.lowercased().hasSuffix(".nxrtpackage") ? UInt64(Int64.max / 2) : Downloads.graphCeiling
+    name.lowercased().hasSuffix(".nxrtpackage") ? UInt64(Int64.max / 2) : HubInstaller.graphCeiling
   }
 
   static func install(hub: HubArtifact, companions: [HubArtifact], progress: Progress, budget: UInt64) async throws -> URL {
     if try await entries().contains(where: { $0.source == hub.url }) {
       throw LabError("This revision is already installed. Select it from the library.")
     }
-    return try await Downloads.shared.install(hub, companions: companions, progress: progress, budget: budget)
+    return try await playgroundDownloads.install(hub, companions: companions, progress: progress, budget: budget)
   }
 
   static func install(bundled name: String) async throws -> URL {
@@ -165,7 +164,7 @@ private enum Library {
     guard let file = Bundle.main.url(forResource: name, withExtension: nil) else {
       throw LabError("Bundled model missing. Reinstall Playground.")
     }
-    return try await publish(LocalFileSource(file), as: name, budget: Downloads.limit)
+    return try await publish(LocalFileSource(file), as: name, budget: HubInstaller.limit)
   }
 
   static func install(_ source: any ModelSource, budget: UInt64) async throws -> URL {
@@ -185,7 +184,7 @@ private enum Library {
     var flags = URLResourceValues()
     flags.isExcludedFromBackup = true
     try staging.setResourceValues(flags)
-    let cap = min(budget, selectionLimit(name), Downloads.ceiling)
+    let cap = min(budget, selectionLimit(name), HubInstaller.ceiling)
     let policy = StagingPolicy(maxBytes: cap, availableBytes: availableBytes())
     let file = try await source.stage(in: stage, policy: policy)
     let staged = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
@@ -207,16 +206,7 @@ private enum Library {
   }
 
   static func selection(in root: URL) throws -> HubSelection? {
-    let descriptor = root.appendingPathComponent(pin)
-    if FileManager.default.fileExists(atPath: descriptor.path) {
-      let flags = try descriptor.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
-      guard flags.isRegularFile == true, flags.isSymbolicLink == false,
-            (flags.fileSize ?? Int.max) <= HubSelection.descriptorLimit else {
-        throw LabError("Invalid Hub selection. Reinstall this model.")
-      }
-      return try HubSelection(descriptor: Data(contentsOf: descriptor), maxBytes: Downloads.ceiling)
-    }
-    return nil
+    try HubSelection.installed(in: root, maxBytes: HubInstaller.ceiling)
   }
 }
 
@@ -395,8 +385,8 @@ struct Models: View {
   let admission: ConcurrencyLimiter
   var scenario: Scenario? = nil
   @State private var choice = DeviceChoice.automatic
-  @State private var modelLimit = Downloads.limit
-  private var graphLimit: Int { Int(min(modelLimit, Downloads.graphCeiling)) }
+  @State private var modelLimit = HubInstaller.limit
+  private var graphLimit: Int { Int(min(modelLimit, HubInstaller.graphCeiling)) }
   @Environment(\.scenePhase) private var phase
   @State private var report: Measurement?
   @State private var source = Source.link
@@ -419,7 +409,7 @@ struct Models: View {
   @State private var storyPrompt = "Once upon a time"
   @State private var showingLibrary = false
   @State private var picker = false
-  @State private var pending: [Downloads.Item] = []
+  @State private var pending: [HubInstaller.Item] = []
   @State private var transfer: Progress?
   @State private var job: Task<Void, Never>?
   @State private var capturing = false
@@ -473,7 +463,7 @@ struct Models: View {
                   Text("Unreadable download plan")
                 }
                 Button("Discard download", role: .destructive) {
-                  start { try await Downloads.shared.discard(item) }
+                  start { try await playgroundDownloads.discard(item) }
                 }
               }
             }
@@ -598,7 +588,7 @@ struct Models: View {
             // A scenario and the Models tab share the same on-disk store.
             let items = try await Library.entries()
             entries = items
-            pending = try await Downloads.shared.list()
+            pending = try await playgroundDownloads.list()
             if let selected, !items.contains(where: { $0.id == selected.id }) {
               select(nil)
             }
@@ -629,7 +619,7 @@ struct Models: View {
       result = nil
       message = nil
     }
-    if modelLimit > Downloads.limit {
+    if modelLimit > HubInstaller.limit {
       Text("Applies to new installs and tensor graph loading. Binary graphs up to 2 GiB. Larger models may exhaust memory.").font(.caption)
     }
     Menu {
@@ -781,7 +771,7 @@ struct Models: View {
         } else if plan.bytes <= modelLimit {
           Button("Install model") { start { try await download(plan) } }
         } else {
-          Text(plan.bytes <= Downloads.ceiling ? "Raise the model limit to install this file." : "Preview only. Installation supports up to 4 GiB.")
+          Text(plan.bytes <= HubInstaller.ceiling ? "Raise the model limit to install this file." : "Preview only. Installation supports up to 4 GiB.")
         }
         Button("Change file") {
           preview = nil
@@ -943,7 +933,7 @@ struct Models: View {
   }
 
   private func download(_ pin: HubArtifact, companions: [HubArtifact] = []) async throws {
-    try Downloads.check([pin] + companions, budget: modelLimit)
+    try HubInstaller.check([pin] + companions, budget: modelLimit)
     let progress = Progress(totalUnitCount: ([pin] + companions).reduce(0) { $0 + Int64($1.bytes) })
     transfer = progress
     defer { transfer = nil }
@@ -984,7 +974,7 @@ struct Models: View {
 
   private func refresh(preferred: URL? = nil) async throws {
     let items = try await Library.entries()
-    pending = try await Downloads.shared.list()
+    pending = try await playgroundDownloads.list()
     entries = items
     if let scenario {
       select(scenario.source.flatMap { url in items.first { $0.source == url } })
@@ -1465,7 +1455,7 @@ struct Models: View {
       do { try await operation() }
       catch is CancellationError {}
       catch { message = error.localizedDescription }
-      if let items = try? await Downloads.shared.list() { pending = items }
+      if let items = try? await playgroundDownloads.list() { pending = items }
       await updateBudget()
     }
   }

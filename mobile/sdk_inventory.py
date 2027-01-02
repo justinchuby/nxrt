@@ -75,6 +75,14 @@ def android(root, version):
                 component[field] == value and pom.findtext("{*}" + tag) == value,
                 f"{name} has inconsistent {field} in Gradle metadata or POM",
             )
+        dependencies = {
+            node.findtext("{*}artifactId") for node in pom.findall(".//{*}dependency")
+        }
+        require(
+            ("kotlinx-coroutines-core" in dependencies)
+            == ("hub" in features or "workflow" in features),
+            f"{name} has inconsistent coroutine dependencies",
+        )
         referenced = set()
         for entry in module["variants"]:
             for item in entry["files"]:
@@ -104,7 +112,7 @@ def android(root, version):
                     "ValidationScope",
                 }
                 if "hub" in features:
-                    wrappers.add("HubSelection")
+                    wrappers.update({"HubSelection", "HubInstaller"})
                 if "workflow" in features:
                     wrappers.update(
                         {"Workflow", "Model", "GenerationEvent", "Utterances", "ClassificationModel", "ForegroundModel", "Synthesizer", "PublicationModel"}
@@ -121,11 +129,12 @@ def android(root, version):
                             "StagingPolicy": "ModelSource",
                         }.get(wrapper, wrapper)
                         sources.getinfo(f"ai/nxrt/{source}.kt")
-                require(
-                    ("ai/nxrt/HubSelection.class" in jar.namelist())
-                    == ("hub" in features),
-                    f"{name} has the wrong Hub selection capability",
-                )
+                for wrapper in ("HubSelection", "HubInstaller"):
+                    require(
+                        (f"ai/nxrt/{wrapper}.class" in jar.namelist())
+                        == ("hub" in features),
+                        f"{name} has the wrong {wrapper} capability",
+                    )
                 bindings = sorted(
                     p for p in jar.namelist() if p.endswith("Native.class")
                 )
@@ -259,6 +268,7 @@ def apple(root, version, suffix):
             "Sources/NXRTModelSource/ModelSource.swift",
             "Sources/NXRTModelSource/ModelStore.swift",
             "Sources/NXRTHub/HubSelection.swift",
+            "Sources/NXRTHub/HubInstaller.swift",
             "HuggingFace/Package.swift",
             "HuggingFace/Package.resolved",
             "HuggingFace/Sources/NXRTHuggingFace/HuggingFaceSource.swift",
