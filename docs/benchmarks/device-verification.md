@@ -4838,3 +4838,54 @@ The same short chat with adaptive MTP and seeds 42–44 produced
 182.55 tok/s at high effort and 153.68 with thinking off. IDs,
 publication groups and speculative statistics matched each control.
 The short prompts do not isolate the long-row TopK path.
+
+### How much can fewer Metal calls save at 4K?
+
+On the 64-core M5 Ultra at faf7774ef, use the 4,096-token raw Python
+prefix above, Q4_K_M target, capacity 4,224 and 128 greedy outputs.
+Use the [paired dispatch harness](qwen4-sampling.md) with
+`NXRT_DECODER_BENCH_SEEDS='[42,43,44]'`, `NXRT_DRIFT_METAL_TIMING=1`
+and `NXRT_SPEC_DYNAMIC_K=0`. Capture stdout and stderr together.
+Use `NXRT_DEVICE_TOKEN_LOOP=2` for ordinary and connected runs and
+0 for split. Both MTP runs use two proposals and the same strided
+Q1_0 shortlist with BF16 rescoring. All three produced identical IDs.
+Both MTP runs accepted 72 of 109 proposals over 55 verification steps.
+
+After one warmup pair per mode, take independent medians across six
+samples per mode. These are separate instrumented runs. The table
+describes where time went on this workload, with no adjustment for
+run order or tracing overhead. See [all samples](qwen4-4k-metal-timing.csv).
+
+| Mode | Decode calls | First to last ms | GPU span ms | Other Metal ms | Outside Metal ms | tok/s | GPU span alone tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 64 | 984.18 | 894.74 | 34.51 | 54.68 | 129.04 | 141.94 |
+| Split MTP | 164 | 788.61 | 635.63 | 63.02 | 89.12 | 161.04 | 199.80 |
+| Connected MTP | 55 | 718.94 | 621.64 | 28.73 | 68.71 | 176.65 | 204.30 |
+
+For sequential calls, sum each call's GPU span to include gaps and
+avoid double counting overlapping command buffers. Other Metal time
+is encode + wait + read minus that span. Outside Metal is the remaining
+first-to-last publication time. Divide the 127 subsequent tokens by
+each elapsed interval. The GPU-only column holds the observed spans
+fixed and removes all remaining time. It is a diagnostic estimate.
+Changes in scheduling can also change the spans themselves.
+
+Ordinary decode needs 705.56 ms for 180 tok/s. Even eliminating all
+time outside GPU spans leaves 189.19 ms to save inside them. Split
+drafts took 0.790 and 1.115 ms at median for the two graph sizes
+(p95 0.821 and 1.143). Three-row verification took 9.762 ms at median
+and 9.945 at p95. At the observed acceptance, 55 verifications at
+that median alone would take 537 ms. Reaching 250 tok/s in 508 ms
+requires cheaper verification or fewer steps. Connected MTP needs
+another 83.94 ms to reach 200 tok/s.
+
+The graph sizes below identify this specific trace. Inspect graph
+boundaries again after changing a model, fusion or proposal policy.
+The parser checks the ordered prefill prefix and decode histogram
+for each sample. It cannot infer graph semantics from node counts.
+
+```sh
+python3 scripts/measure_decoder_metal.py --mode ordinary --prefill 2382:2 --decode 1788:63,866:1 ordinary.log
+python3 scripts/measure_decoder_metal.py --mode split --prefill 2454:2,91:16 --decode 136:66,161:43,1332:55 split.log
+python3 scripts/measure_decoder_metal.py --mode connected --prefill 2454:2,91:16 --decode 1647:11,1679:28,1680:15,1512:1 connected.log
+```
